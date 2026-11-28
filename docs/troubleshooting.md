@@ -246,6 +246,35 @@ RouterOS отдаёт контейнеру серверы роутера — о�
 
 Для RouterOS 7.20 и ниже -- `awg-proxy-armv5-7.20-Docker.tar.gz`. Свежие конфиги из конфигуратора определяют эти устройства автоматически.
 
+## ERROR parsing http: too big field size
+
+Сценарий «Весь не-РФ трафик через туннель»: список RU-адресов не скачивается
+ни при установке, ни ночью, ни вручную. В логе роутера:
+
+```
+fetch,info Download from github.com FAILED: ERROR parsing http: too big field size
+script,error RU list: download failed and no cached file available
+```
+
+Если список уже лежал на диске, вторая строка другая —
+`RU list: download failed, keeping cached version`, и маршрутизация работает на
+старом списке. Если не лежал, российский трафик тоже уходит в туннель.
+
+Причина: на ссылку релиза github.com отвечает заголовком, который `/tool/fetch`
+в RouterOS не разбирает. Свежий конфигуратор скачивает список через
+`api.github.com`.
+
+Скрипт на роутере сам не обновится. Сгенерируйте скрипты в конфигураторе заново
+и выполните из шага 2 две команды под строкой
+`# RU address list update script`: первая удаляет старый скрипт, вторая ставит
+новый. Повторять шаг 2 целиком не обязательно. Затем запустите обновление:
+
+```routeros
+/system/script/run awg-proxy-1-ru-update
+```
+
+В логе должно появиться `RU list: fresh version imported`.
+
 ## Список RU-адресов не загружается после перезагрузки
 
 При использовании сценария "Весь не-РФ трафик через туннель" список RU-адресов может не загружаться автоматически после перезагрузки роутера. Типичные причины:
@@ -287,7 +316,7 @@ DHCP и DNS могут быть недоступны в первые секун�
 ```routeros
 :local waitNet 0
 :while ($waitNet < 60) do={
-  :do { :resolve "github.com"; :set waitNet 99 } on-error={ :delay 5s; :set waitNet ($waitNet + 5) }
+  :do { :resolve "api.github.com"; :set waitNet 99 } on-error={ :delay 5s; :set waitNet ($waitNet + 5) }
 }
 ```
 

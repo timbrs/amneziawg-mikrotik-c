@@ -247,6 +247,37 @@ Solution -- use the armv5 image:
 
 For RouterOS 7.20 and below use `awg-proxy-armv5-7.20-Docker.tar.gz`. Fresh configs from the configurator detect these devices automatically.
 
+## ERROR parsing http: too big field size
+
+The "All non-RU traffic through tunnel" scenario: the RU address list is not
+downloaded during install, by the nightly run or by hand. The router log shows:
+
+```
+fetch,info Download from github.com FAILED: ERROR parsing http: too big field size
+script,error RU list: download failed and no cached file available
+```
+
+If the list was already on disk, the second line reads
+`RU list: download failed, keeping cached version` instead, and routing keeps
+working on the old list. If it was not, Russian traffic goes into the tunnel
+as well.
+
+The cause: github.com answers the release link with a header that RouterOS
+`/tool/fetch` cannot parse. The current configurator downloads the list through
+`api.github.com`.
+
+The script on the router does not update itself. Generate the scripts in the
+configurator again and run two commands from step 2, the ones under the
+`# RU address list update script` line: the first removes the old script, the
+second installs the new one. There is no need to repeat the whole of step 2.
+Then start the update:
+
+```routeros
+/system/script/run awg-proxy-1-ru-update
+```
+
+The log should show `RU list: fresh version imported`.
+
 ## RU address list not loading after reboot
 
 When using the "All non-RU traffic through tunnel" scenario, the RU address list may not load automatically after a router reboot. Common causes:
@@ -288,7 +319,7 @@ DHCP and DNS may be unavailable in the first seconds after boot. The script wait
 ```routeros
 :local waitNet 0
 :while ($waitNet < 60) do={
-  :do { :resolve "github.com"; :set waitNet 99 } on-error={ :delay 5s; :set waitNet ($waitNet + 5) }
+  :do { :resolve "api.github.com"; :set waitNet 99 } on-error={ :delay 5s; :set waitNet ($waitNet + 5) }
 }
 ```
 
