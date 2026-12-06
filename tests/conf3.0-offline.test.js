@@ -115,6 +115,31 @@ ok('offline: a missing list is logged as such',
    ruOff.indexOf('offline install and no list file on the router') >= 0, ruOff);
 ok('offline: the cached list is still imported', ruOff.indexOf('RU list: imported from cache') >= 0);
 
+/* ---- the RU download itself (#87) ----
+ * github.com answers the release link with a header RouterOS cannot take
+ * ("ERROR parsing http: too big field size"), so the list comes through the API.
+ * And an update that failed half way must not cost the list that works. */
+function inOrder(text, parts) {
+    let pos = -1;
+    return parts.every(p => (pos = text.indexOf(p, pos + 1)) >= 0);
+}
+ok('online: the list comes through the API',
+   ruOn.indexOf('url=\\"https://api.github.com/repos/timbrs/ru-ranges/releases/latest\\"') >= 0);
+ok('online: and never through the release link',
+   ruOn.indexOf('github.com/timbrs/ru-ranges/releases/latest/download') < 0);
+ok('online: the asset is asked for as a file', ruOn.indexOf('Accept: application/octet-stream') >= 0);
+ok('online: the cache is replaced only by a list that arrived whole and imported',
+   inOrder(ruOn, ['dst-path=\\$newFile', '!= \\$assetSize', '/import file=\\$newFile',
+                  '/file/set [find where name=\\$newFile] name=\\$rscFile']) &&
+   ruOn.indexOf('dst-path=\\$rscFile') < 0);
+ok('online: a failed import puts the cached list back',
+   inOrder(ruOn, ['/file/set [find where name=\\$newFile]', '\\$stage = \\"import\\"', '/import file=\\$rscFile']));
+ok('a re-run replaces the script instead of failing on its name',
+   inOrder(ruOn, ['/system/script/remove [find where name=awg-proxy-1-ru-update]',
+                  '/system/script/add name=awg-proxy-1-ru-update']));
+ok('the first run comes last: nothing is pasted while it holds the terminal',
+   ruOn.indexOf('/tool/netwatch/add') >= 0 && ruOn.endsWith('/system/script/run awg-proxy-1-ru-update'));
+
 /* ---- end to end: the section shows up ---- */
 function generateWith(offline) {
     setOffline(offline);

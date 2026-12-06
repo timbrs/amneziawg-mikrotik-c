@@ -1534,6 +1534,7 @@
     })();
 
     var RU_RANGES_BASE = 'https://github.com/timbrs/ru-ranges/releases/latest/download/';
+    var RU_RANGES_API = 'https://api.github.com/repos/timbrs/ru-ranges/releases/latest';
 
     // RouterOS condition, over $rbModel and $bName, for boards that report
     // architecture-name "arm" but only run ARMv5 code: hEX refresh (E50UG),
@@ -3889,29 +3890,52 @@
             scriptSrc.push(':if (!\\$hasCache) do={ :log error \\"RU list: offline install and no list file on the router\\" }');
         } else {
             scriptSrc.push(':while (\\$waitNet < 60) do={');
-            scriptSrc.push('  :do { :resolve \\"github.com\\"; :set waitNet 99 } on-error={ :delay 5s; :set waitNet (\\$waitNet + 5) }');
+            scriptSrc.push('  :do { :resolve \\"api.github.com\\"; :set waitNet 99 } on-error={ :delay 5s; :set waitNet (\\$waitNet + 5) }');
             scriptSrc.push('}');
         }
         // Offline: nothing to download, and leaving the block in would log a
         // misleading "no network after 60s" on every boot and every daily run.
         if (!offline) {
+            // Through the API, not the release link: github.com answers that link
+            // with a header /tool/fetch cannot take, "ERROR parsing http: too big
+            // field size" (#87). The download lands next to the cache and replaces
+            // it only after it arrived whole and imported, so a failed update
+            // leaves the previous list in place, in the firewall and on disk.
             scriptSrc.push(':if (\\$waitNet >= 99) do={');
+            scriptSrc.push('  :local newFile (\\$disk . \\"/' + prefix + '-ru-new.rsc\\")');
+            scriptSrc.push('  :local stage \\"download\\"');
             scriptSrc.push('  :do {');
-            scriptSrc.push('    /tool/fetch url=(\\"' + RU_RANGES_BASE + '\\" . \\$rscName) dst-path=\\$rscFile mode=https http-header-field=\\"User-Agent: MikroTik\\" http-max-redirect-count=10');
+            scriptSrc.push('    :local rel [:deserialize from=json ([/tool/fetch url=\\"' + RU_RANGES_API + '\\" http-header-field=\\"User-Agent: MikroTik\\" output=user as-value]->\\"data\\")]');
+            scriptSrc.push('    :local assetUrl \\"\\"');
+            scriptSrc.push('    :local assetSize 0');
+            scriptSrc.push('    :foreach asset in=(\\$rel->\\"assets\\") do={');
+            scriptSrc.push('      :if ((\\$asset->\\"name\\") = \\$rscName) do={ :set assetUrl (\\$asset->\\"url\\"); :set assetSize [:tonum (\\$asset->\\"size\\")] }');
+            scriptSrc.push('    }');
+            scriptSrc.push('    /tool/fetch url=\\$assetUrl dst-path=\\$newFile http-header-field=\\"User-Agent: MikroTik,Accept: application/octet-stream\\" http-max-redirect-count=10');
             scriptSrc.push('    :delay 5s');
+            scriptSrc.push('    :if ([/file/get [find where name=\\$newFile] size] != \\$assetSize) do={ :error \\"RU list: incomplete download\\" }');
             scriptSrc.push('    :log info \\"RU list: downloaded\\"');
+            scriptSrc.push('    :set stage \\"import\\"');
             scriptSrc.push('    :do { /ip/firewall/address-list/remove [find where list=RU and comment=RIPE-RU] } on-error={}');
             scriptSrc.push('    :delay 1s');
-            scriptSrc.push('    /import file=\\$rscFile');
+            scriptSrc.push('    /import file=\\$newFile');
+            scriptSrc.push('    :do { /file/remove [find where name=\\$rscFile] } on-error={}');
+            scriptSrc.push('    /file/set [find where name=\\$newFile] name=\\$rscFile');
             scriptSrc.push('    :log info \\"RU list: fresh version imported\\"');
             scriptSrc.push('    :local otherName \\"ru_ranges.rsc\\"');
             scriptSrc.push('    :if (!\\$schedOk) do={ :set otherName \\"ru_ranges_timeout.rsc\\" }');
             scriptSrc.push('    :do { /file/remove [find where name=(\\$disk . \\"/\\" . \\$otherName)] } on-error={}');
             scriptSrc.push('  } on-error={');
+            scriptSrc.push('    :if (\\$stage = \\"import\\" && [:len [/file/find where name=\\$rscFile]] > 0) do={');
+            scriptSrc.push('      :do { /ip/firewall/address-list/remove [find where list=RU and comment=RIPE-RU] } on-error={}');
+            scriptSrc.push('      :delay 1s');
+            scriptSrc.push('      :do { /import file=\\$rscFile } on-error={}');
+            scriptSrc.push('    }');
+            scriptSrc.push('    :do { /file/remove [find where name=\\$newFile] } on-error={}');
             scriptSrc.push('    :if (!\\$hasCache) do={');
-            scriptSrc.push('      :log error \\"RU list: download failed and no cached file available\\"');
+            scriptSrc.push('      :log error (\\"RU list: \\" . \\$stage . \\" failed and no cached file available\\")');
             scriptSrc.push('    } else={');
-            scriptSrc.push('      :log warning \\"RU list: download failed, keeping cached version\\"');
+            scriptSrc.push('      :log warning (\\"RU list: \\" . \\$stage . \\" failed, keeping cached version\\")');
             scriptSrc.push('    }');
             scriptSrc.push('  }');
             scriptSrc.push('} else={');
@@ -3919,7 +3943,10 @@
             scriptSrc.push('}');
         }
 
+        // A re-run must replace the script: add alone fails on the existing name
+        // and leaves the old source in place, so a fix here would never arrive.
         lines.push('# RU address list update script');
+        lines.push(':do { /system/script/remove [find where name=' + prefix + '-ru-update] } on-error={}');
         lines.push('/system/script/add name=' + prefix + '-ru-update comment=' + prefix + ' source="' + scriptSrc.join('\\n') + '"');
         lines.push('# Schedulers: on boot (interval=0 required for startup trigger) + daily at 04:00');
         lines.push('# Skipped if scheduler is not allowed by device-mode (update script falls back to permanent list)');
@@ -3934,12 +3961,14 @@
         lines.push('    :put "To enable auto-updates: /system/device-mode/update scheduler=yes"');
         lines.push('  }');
         lines.push('}');
-        lines.push('# First run (immediate)');
-        lines.push('/system/script/run ' + prefix + '-ru-update');
-
         if (document.getElementById('netwatch-enable').checked) {
             lines = lines.concat(buildNetwatch(prefix, prefix + '-non-ru'));
         }
+
+        // Last on purpose: the run holds the terminal for the whole download and
+        // import, and whatever WinBox pastes meanwhile is lost.
+        lines.push('# First run (immediate)');
+        lines.push('/system/script/run ' + prefix + '-ru-update');
 
         return lines;
     }
