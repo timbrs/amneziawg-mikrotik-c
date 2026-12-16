@@ -248,7 +248,7 @@ AWG_SRC_PORT=12345   # fixed port 12345
 
 **`AWG_TIMEOUT`** -- how many seconds the server may stay silent in reply to a handshake before the proxy reconnects (re-resolve DNS + new socket + a fresh check of both address families).
 
-What counts is not idleness but the server's silence while the client is alive: an established tunnel with no traffic is legitimately quiet, and a keepalive expects no answer, so neither triggers a reconnect on its own. The signal is an unanswered handshake init -- WireGuard always answers one when it can, so silence in reply means the path is gone, not the traffic. That is why a short value is safe and causes no false reconnects.
+What counts is not idleness but the server's silence while the client is alive: an established tunnel with no traffic is legitimately quiet, and a keepalive expects no answer, so neither triggers a reconnect on its own. The signal is an unanswered handshake init -- WireGuard always answers one when it can, so silence in reply means the path is gone, not the traffic. That is why a short value is safe and causes no false reconnects. What counts as the server answering is only what parses as AmneziaWG, and for an unanswered init only the handshake response to it (its receiver index is the sender index of one of the client's last initiations, or its MAC1 verifies against `AWG_CLIENT_PUB`). Anything else that comes from the server's address (a website on the same port, a DPI box answering with its own datagrams) is no answer: the time runs as in silence for `AWG_TIMEOUT`, for a port change from `AWG_REMOTE` and for the move to the next `AWG_FB_*` stage.
 
 ```
 AWG_TIMEOUT=60    # default, 1 minute

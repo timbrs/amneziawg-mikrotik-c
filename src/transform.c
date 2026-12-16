@@ -448,10 +448,44 @@ int awg_rt_proved_handshake(const awg_config_t *cfg, const awg_profile_t *pr,
     return 0;
 }
 
+int awg_response_proved(const awg_config_t *cfg, const awg_profile_t *pr,
+                        const uint8_t *pkt, int n, awg_hp_ks_t *ks) {
+    if (!cfg->mac1key_in || n < 4) return 0;
+    if (!(n == pr->resp_total || (pr->rt && n > pr->resp_total))) return 0;
+    uint32_t type_mask = 0;
+    awg_hp_ks_t local;
+    if (pr->hp_on) {
+        if (n < AWG_HP_MIN_PADDING) return 0;
+        if (!ks) { local.valid = 0; ks = &local; }
+        type_mask = read32_le(hp_recv_ks(cfg, pkt, ks));
+    }
+    return hrange_contains(&pr->h2, read32_le(pkt + pr->s2) ^ type_mask) &&
+           rt_mac1_proves(cfg, pr, pkt, pr->s2, WG_RESP_SIZE, 60);
+}
+
+int awg_response_receiver(const awg_config_t *cfg, const awg_profile_t *pr,
+                          const uint8_t *pkt, int n, awg_hp_ks_t *ks, uint32_t *rcv) {
+    if (!(n == pr->resp_total || (pr->rt && n > pr->resp_total))) return 0;
+    uint32_t type_mask = 0, rcv_mask = 0;
+    awg_hp_ks_t local;
+    if (pr->hp_on) {
+        if (n < AWG_HP_MIN_PADDING) return 0;
+        if (!ks) { local.valid = 0; ks = &local; }
+        /* The message is XOR'd with the keystream from its first byte: the
+         * type with bytes 0-3 of it, the receiver index (bytes 8-11) with 8-11. */
+        const uint8_t *kstream = hp_recv_ks(cfg, pkt, ks);
+        type_mask = read32_le(kstream);
+        rcv_mask = read32_le(kstream + 8);
+    }
+    if (!hrange_contains(&pr->h2, read32_le(pkt + pr->s2) ^ type_mask)) return 0;
+    *rcv = read32_le(pkt + pr->s2 + 8) ^ rcv_mask;
+    return 1;
+}
+
 __attribute__((hot))
 uint8_t *transform_inbound_profile(uint8_t *buf, int n, const awg_config_t *cfg,
                                    const awg_profile_t *pr, awg_hp_ks_t *ks,
-                                   int *out_len) {
+                                   int resp_proved, int *out_len) {
     if (n < 4) return NULL;
 
     /* Fast path: identity transform (never taken when hp is on — h4_noop
@@ -496,7 +530,7 @@ uint8_t *transform_inbound_profile(uint8_t *buf, int n, const awg_config_t *cfg,
     if (n == pr->resp_total || (pr->rt && n > pr->resp_total)) {
         uint32_t h = read32_le(buf + pr->s2) ^ type_mask;
         if (hrange_contains(&pr->h2, h)) {
-            if (!prove || rt_mac1_proves(cfg, pr, buf, pr->s2, WG_RESP_SIZE, 60))
+            if (resp_proved || !prove || rt_mac1_proves(cfg, pr, buf, pr->s2, WG_RESP_SIZE, 60))
                 goto is_resp;
             maybe_resp = 1;
         }
@@ -549,7 +583,7 @@ is_resp:
 __attribute__((hot))
 uint8_t *transform_inbound(uint8_t *buf, int n, const awg_config_t *cfg, int *out_len) {
     return transform_inbound_profile(buf, n, cfg, config_active_profile(cfg),
-                                     NULL, out_len);
+                                     NULL, 0, out_len);
 }
 
 int generate_junk(const awg_config_t *cfg, uint64_t seed, int *sizes) {

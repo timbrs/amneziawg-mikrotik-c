@@ -1851,7 +1851,7 @@ static void test_multi_profile_switch(void) {
             int in_len;
             memcpy(wire, out, (size_t)out_len);
             uint8_t *res = transform_inbound_profile(wire, out_len, &cfg,
-                                                     &cfg.profiles[k], &ks, &in_len);
+                                                     &cfg.profiles[k], &ks, 0, &in_len);
             if (!res) continue;
             ASSERT_EQ(matched, -1); /* exactly one stage may claim it */
             matched = k;
@@ -2056,6 +2056,35 @@ static void test_rt_wide_h_init_stays_init(void) {
     }
 }
 
+/* Normal mode: the client's watchdogs wait for a handshake response, and one
+ * counts when its MAC1 verifies with AWG_CLIENT_PUB's key: what a website's
+ * datagram, whatever its bytes, does not pass. */
+static void test_response_proof_is_the_servers_mac1(void) {
+    for (int hp = 0; hp < 2; hp++) {
+        static awg_config_t cfg, nokey;
+        rt_wide_config(&cfg, hp, 1);
+        rt_wide_config(&nokey, hp, 0);
+        const awg_profile_t *pr = config_active_profile(&cfg);
+        uint8_t pkt[AWG_PACKET_BUF_SIZE];
+
+        int n = rt_wire(&cfg, pkt, cfg.s2, WG_RESP_SIZE, 60, cfg.s2 + WG_RESP_SIZE);
+        ASSERT(awg_response_proved(&cfg, pr, pkt, n, NULL));
+        n = rt_wire(&cfg, pkt, cfg.s2, WG_RESP_SIZE, 60, 500);    /* with a tail */
+        ASSERT(awg_response_proved(&cfg, pr, pkt, n, NULL));
+        ASSERT(!awg_response_proved(&nokey, config_active_profile(&nokey), pkt, n, NULL));   /* nothing to prove with */
+
+        pkt[cfg.s2 + 60] ^= 0x01;                                  /* a bit of its MAC1 */
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, n, NULL));
+
+        n = rt_wire(&cfg, pkt, cfg.s1, WG_INIT_SIZE, 116, 500);   /* an initiation is no answer */
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, n, NULL));
+
+        for (int i = 0; i < 1200; i++) pkt[i] = (uint8_t)(i * 31 + 17);   /* bytes that fit every range */
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, 1200, NULL));
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, 3, NULL));
+    }
+}
+
 /* Data must never be taken for a handshake, however its bytes fall. */
 static void test_rt_wide_h_transport_is_not_a_handshake(void) {
     for (int hp = 0; hp < 2; hp++) {
@@ -2092,6 +2121,79 @@ static void test_rt_unproved_is_the_last_resort(void) {
     ASSERT(res != NULL);
     ASSERT_EQ(out_len, WG_RESP_SIZE);
     ASSERT_EQ(read32_le(res), WG_HANDSHAKE_RESPONSE);
+}
+
+/* A hub that cannot make MAC1 verify for this client still answers with a
+ * response that names the client's initiation: its receiver index is read through
+ * the header protection, whatever tail the datagram carries. */
+static void test_a_responses_receiver_index_is_read_through_header_protection(void) {
+    const uint8_t plain[4] = { (uint8_t)(8 * 13 + 7), (uint8_t)(9 * 13 + 7), (uint8_t)(10 * 13 + 7), (uint8_t)(11 * 13 + 7) };
+    uint32_t want;
+    memcpy(&want, plain, 4);
+    for (int hp = 0; hp < 2; hp++) {
+        static awg_config_t cfg;
+        rt_wide_config(&cfg, hp, 1);
+        const awg_profile_t *pr = config_active_profile(&cfg);
+        uint8_t pkt[AWG_PACKET_BUF_SIZE];
+        uint32_t rcv = 0;
+        for (int tail = 0; tail <= 300; tail += 150) {
+            int n = rt_wire(&cfg, pkt, cfg.s2, WG_RESP_SIZE, 60, cfg.s2 + WG_RESP_SIZE + tail);
+            rcv = 0;
+            ASSERT_EQ(awg_response_receiver(&cfg, pr, pkt, n, NULL, &rcv), 1);
+            ASSERT_EQ(rcv, want);
+        }
+        int n = rt_wire(&cfg, pkt, cfg.s2, WG_RESP_SIZE, 60, cfg.s2 + WG_RESP_SIZE);
+        ASSERT_EQ(awg_response_receiver(&cfg, pr, pkt, n - 1, NULL, &rcv), 0);   /* too short for a response */
+        cfg.h2 = (hrange_t){5, 5};                                                /* and a type that is not H2 */
+        config_compute(&cfg);
+        ASSERT_EQ(awg_response_receiver(&cfg, config_active_profile(&cfg), pkt, n, NULL, &rcv), 0);
+    }
+}
+
+/* With wide H ranges and trailers a response whose MAC1 cannot be proved is a
+ * candidate only, and the cookie reply or transport data it also looks like wins
+ * (a third of such responses, with the ranges of a real profile). The caller that
+ * has proved it by the receiver index settles it: a response before anything. */
+static void test_a_proved_response_is_a_response_before_its_lookalikes(void) {
+    for (int hp = 0; hp < 2; hp++) {
+        static awg_config_t cfg;
+        rt_wide_config(&cfg, hp, 1);                 /* every range covers everything: every offset looks like every type */
+        const awg_profile_t *pr = config_active_profile(&cfg);
+        uint8_t pkt[AWG_PACKET_BUF_SIZE], copy[AWG_PACKET_BUF_SIZE];
+        int n = rt_wire(&cfg, pkt, cfg.s2, WG_RESP_SIZE, 60, 500);
+        pkt[cfg.s2 + 60] ^= 0x55;                    /* the hub could not make the MAC1 verify for this client */
+        int out_len;
+        memcpy(copy, pkt, (size_t)n);
+        uint8_t *res = transform_inbound_profile(copy, n, &cfg, pr, NULL, 0, &out_len);
+        ASSERT(res != NULL);
+        ASSERT(read32_le(res) != WG_HANDSHAKE_RESPONSE);
+        memcpy(copy, pkt, (size_t)n);
+        res = transform_inbound_profile(copy, n, &cfg, pr, NULL, 1, &out_len);
+        ASSERT(res != NULL);
+        ASSERT_EQ(out_len, WG_RESP_SIZE);
+        ASSERT_EQ(read32_le(res), WG_HANDSHAKE_RESPONSE);
+    }
+}
+
+/* The proof settles responses only: anything the size and type of a response do
+ * not fit goes the way it always did. */
+static void test_a_proved_response_does_not_claim_what_is_not_one(void) {
+    static awg_config_t cfg;
+    rt_wide_config(&cfg, 0, 1);
+    const awg_profile_t *pr = config_active_profile(&cfg);
+    uint8_t pkt[AWG_PACKET_BUF_SIZE];
+    for (int i = 0; i < 1200; i++) pkt[i] = (uint8_t)(i * 31 + 17);
+    cfg.h2 = (hrange_t){5, 5};                       /* not the type of a response */
+    cfg.h3 = (hrange_t){0, 0};
+    cfg.h1 = (hrange_t){0, 0};
+    config_compute(&cfg);
+    pr = config_active_profile(&cfg);
+    write32_le(pkt + cfg.s4, 0x55555555u);
+    int out_len;
+    uint8_t *res = transform_inbound_profile(pkt, 1200, &cfg, pr, NULL, 1, &out_len);
+    ASSERT(res != NULL);
+    ASSERT_EQ(read32_le(res), WG_TRANSPORT_DATA);
+    ASSERT_EQ(out_len, 1200 - cfg.s4);
 }
 
 /* No client key, nothing to check MAC1 with: the old order, not a dropped handshake. */
@@ -2303,8 +2405,12 @@ int main(void) {
     RUN_TEST(rt_is_per_profile);
     RUN_TEST(rt_wide_h_response_stays_response);
     RUN_TEST(rt_wide_h_init_stays_init);
+    RUN_TEST(response_proof_is_the_servers_mac1);
     RUN_TEST(rt_wide_h_transport_is_not_a_handshake);
     RUN_TEST(rt_unproved_is_the_last_resort);
+    RUN_TEST(a_responses_receiver_index_is_read_through_header_protection);
+    RUN_TEST(a_proved_response_is_a_response_before_its_lookalikes);
+    RUN_TEST(a_proved_response_does_not_claim_what_is_not_one);
     RUN_TEST(rt_without_key_keeps_old_order);
     RUN_TEST(rt_off_needs_no_mac1);
     TEST_MAIN_END();

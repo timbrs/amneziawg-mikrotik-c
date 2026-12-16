@@ -3261,6 +3261,11 @@ static void *c2s_thread_normal(void *arg) {
                     /* Every init, not just the first: this is what tells the
                      * watchdog the tunnel is trying to come up rather than
                      * merely sitting idle. */
+                    if (n >= 8) {
+                        uint32_t sidx;
+                        memcpy(&sidx, data + 4, 4);
+                        init_idx_note(p, sidx);
+                    }
                     atomic_store_explicit(&p->client_init, 1, memory_order_relaxed);
                     if (!atomic_exchange_explicit(&p->fe_init_seen, 1, memory_order_relaxed)) {
                         char nb[12];
@@ -3434,7 +3439,7 @@ static void *c2s_thread_reverse(void *arg) {
             }
 
             int out_len;
-            uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, &out_len);
+            uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, 0, &out_len);
             if (!out && multi) {
                 /* Backward compat: the peer may be on another stage of the
                  * chain (an old v1/v2 site talking to a v3 config). Walk the
@@ -3443,7 +3448,7 @@ static void *c2s_thread_reverse(void *arg) {
                 for (int k = 0; k < cfg->profile_count; k++) {
                     if (k == prof) continue;
                     out = transform_inbound_profile(pkt, n, cfg, &cfg->profiles[k],
-                                                    &ks, &out_len);
+                                                    &ks, 0, &out_len);
                     if (!out) continue;
                     prof = k;
                     pr = &cfg->profiles[k];
@@ -3528,7 +3533,8 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
                 h ^= mask;
             }
             if (hrange_contains(&cfg->h4, h) &&
-                !(cfg->rt && awg_rt_proved_handshake(cfg, config_active_profile(cfg), pkt, n, mask))) {
+                !(cfg->rt && (awg_rt_proved_handshake(cfg, config_active_profile(cfg), pkt, n, mask) ||
+                              response_names_init(p, config_active_profile(cfg), pkt, n, &ks)))) {
                 if (kstream)
                     chacha20_xor_ks(pkt + s4, kstream, AWG_HP_TRANSPORT_HDR);
                 uint32_t wt = WG_TRANSPORT_DATA;
@@ -3547,9 +3553,17 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
     }
 
     /* Slow path: handshake or unknown */
+    const awg_profile_t *pr = config_active_profile(cfg);
+    /* Only the server we dialled can make a response whose MAC1 verifies, and
+     * the transform below rewrites that MAC1: so it is checked first. */
+    const int proved = awg_response_proved(cfg, pr, pkt, n, &ks);
+    /* A hub that cannot make the MAC1 verify for this client still answers
+     * with a response that names the client's initiation; that settles what the
+     * datagram is before the lookalikes (a cookie reply, transport data) that
+     * wide H ranges with trailers make of a third of such responses. */
+    const int named = !proved && response_names_init(p, pr, pkt, n, &ks);
     int out_len;
-    uint8_t *out = transform_inbound_profile(pkt, n, cfg, config_active_profile(cfg),
-                                             &ks, &out_len);
+    uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, proved || named, &out_len);
     if (!out) {
         log_debug("s2c: junk packet dropped");
         return 0;
@@ -3569,6 +3583,12 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
         const char *parts[] = { "s2c: handshake type=", type_str, " size=", u32_to_str(nb, out_len) };
         log_debugn(parts, 4);
     }
+    /* The answer to our initiation, for the watchdogs: a response that names
+     * one of the client's recent initiations (its index is spent), or whose MAC1
+     * verifies with AWG_CLIENT_PUB. Nothing else that parses as a response is
+     * taken for one. */
+    if (mtype == WG_HANDSHAKE_RESPONSE && response_answers_init(p, proved, out, out_len))
+        atomic_store_explicit(&p->last_remote_resp, 1, memory_order_relaxed);
     if (mtype == WG_HANDSHAKE_RESPONSE &&
         !atomic_exchange_explicit(&p->fe_resp_received, 1, memory_order_relaxed)) {
         char nb[12];
@@ -3762,6 +3782,7 @@ static int do_reconnect_locked(proxy_t *p) {
 
     atomic_store_explicit(&p->last_active, 1, memory_order_relaxed);
     atomic_store_explicit(&p->last_remote_rx, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->last_remote_resp, 0, memory_order_relaxed);
     atomic_store_explicit(&p->client_init, 0, memory_order_relaxed);
     if (p->cfg->mode == AWG_MODE_NORMAL)
         atomic_store_explicit(&p->has_client, 0, memory_order_release);
@@ -3900,7 +3921,6 @@ static void *s2c_thread(void *arg) {
             }
 
             atomic_store_explicit(&p->last_active, 1, memory_order_relaxed);
-            atomic_store_explicit(&p->last_remote_rx, 1, memory_order_relaxed);
             reconnect_backoff = 1;
 
             if (!atomic_exchange_explicit(&p->fe_remote_pkt, 1, memory_order_relaxed)) {
@@ -3946,6 +3966,10 @@ static void *s2c_thread(void *arg) {
                 process_s2c_pkt_normal(p, p->gro_buf, n,
                                        ss->iovecs, ss->addrs, &nsend);
             }
+            /* Only what parsed is an answer: a datagram that did not is whatever
+             * a website, a scanner or a DPI box sent. */
+            if (nsend > 0)
+                atomic_store_explicit(&p->last_remote_rx, 1, memory_order_relaxed);
         } else {
             /* Non-GRO path (or reverse mode): recvmmsg with MSG_WAITFORONE */
             if (gro_rearm_in > 0 && --gro_rearm_in == 0 && !reverse &&
@@ -3968,7 +3992,9 @@ static void *s2c_thread(void *arg) {
             prev_nrecv = nrecv;
 
             atomic_store_explicit(&p->last_active, 1, memory_order_relaxed);
-            atomic_store_explicit(&p->last_remote_rx, 1, memory_order_relaxed);
+            /* Reverse and server mode: the remote is our own WireGuard. */
+            if (reverse)
+                atomic_store_explicit(&p->last_remote_rx, 1, memory_order_relaxed);
             reconnect_backoff = 1;
 
             if (!atomic_exchange_explicit(&p->fe_remote_pkt, 1, memory_order_relaxed)) {
@@ -3996,6 +4022,8 @@ static void *s2c_thread(void *arg) {
                                            ss->iovecs, ss->addrs, &nsend);
                 }
             }
+            if (!reverse && nsend > 0)
+                atomic_store_explicit(&p->last_remote_rx, 1, memory_order_relaxed);
         }
 
         /* The busy tick is shared only when it moves, at most once a tick. */
@@ -4263,6 +4291,113 @@ static void sp_tick(proxy_t *p, spin_ctl_t *c) {
     }
 }
 
+/* One counter, driven by the remote's silence alone. The pair it replaced each
+ * zeroed the other's condition, so any traffic sparser than one packet per
+ * tick — a 25 s WireGuard keepalive, say — kept both pinned near zero and the
+ * watchdog never fired at all, leaving a wedged tunnel wedged indefinitely.
+ *
+ * Silence on its own is not a fault: an established tunnel with nothing to
+ * carry is legitimately quiet, and keepalives draw no reply. A handshake init
+ * does — WireGuard answers one whenever it can — so an init that goes
+ * unanswered for the whole timeout is the unambiguous signal that the path, not
+ * the traffic, has stopped. That is when the run may drop what it learned.
+ *
+ * What counts as the remote answering: an initiation is answered by a
+ * handshake response and by nothing else, and with none outstanding anything
+ * that parses as AmneziaWG is proof of life. A datagram that does not parse is
+ * none (see silence_t): a server that shares its port with a website answers a
+ * client it does not know with the site's datagrams, and with wide H ranges
+ * some of what a website says parses as a transport packet. */
+unsigned silence_tick(silence_t *s, const silence_in_t *in, const silence_cfg_t *c) {
+    unsigned act = 0;
+    if (in->resp) s->unanswered = 0;
+    else if (in->init) s->unanswered = 1;
+    const int alive = in->resp || (in->rx && !s->unanswered);
+
+    /* Fallback probing (initiator side of a dual-profile s2s config): after
+     * fb_checks ticks of the client sending but the remote not answering,
+     * switch to the other profile. Biased to the primary — we only leave it once
+     * it demonstrably fails, and lock onto whichever profile the remote answers
+     * on. */
+    if (c->fb_checks) {
+        if (alive) {
+            s->fb_count = 0;   /* current profile works, stay on it */
+        } else if (in->active && ++s->fb_count >= c->fb_checks) {
+            act |= SIL_SWITCH_PROFILE;
+            s->fb_count = 0;
+            /* The profile switch reconnects on its own; the silence watchdog
+             * must not also count this stretch against the new profile it has
+             * not yet tried. */
+            s->silent = 0;
+            s->unanswered = 0;
+        }
+    }
+
+    if (alive) {
+        s->silent = 0;
+        s->hop_rounds = 0;
+        return act;
+    }
+    if (in->init) s->unanswered = 1;
+    if (s->silent < c->checks_needed) s->silent++;
+    if (c->hop_checks && s->unanswered && s->silent >= c->hop_checks) {
+        act |= SIL_HOP;
+        /* he_reset means "the family we settled on may be the dead one" — a
+         * verdict that needs a long silence, not one short hop. Raise it once
+         * per AWG_TIMEOUT worth of hops so the hop keeps its own, faster
+         * clock. */
+        if (++s->hop_rounds * c->hop_checks >= c->checks_needed) {
+            s->hop_rounds = 0;
+            act |= SIL_HE_RESET;
+        }
+        s->silent = 0;
+        s->unanswered = 0;
+    } else if (s->silent >= c->checks_needed && s->unanswered) {
+        act |= SIL_RECONNECT | SIL_HE_RESET;
+        s->silent = 0;
+        s->unanswered = 0;
+    }
+    return act;
+}
+
+void init_idx_note(proxy_t *p, uint32_t idx) {
+    if (!idx) return;
+    atomic_store_explicit(&p->init_idx[p->init_idx_pos++ % AWG_INIT_IDX_N], idx, memory_order_release);
+}
+
+static int init_idx_has(const proxy_t *p, uint32_t rcv) {
+    if (!rcv) return 0;
+    for (int i = 0; i < AWG_INIT_IDX_N; i++)
+        if (atomic_load_explicit(&p->init_idx[i], memory_order_acquire) == rcv) return 1;
+    return 0;
+}
+
+int init_idx_take(proxy_t *p, uint32_t rcv) {
+    if (!rcv) return 0;
+    int taken = 0;
+    for (int i = 0; i < AWG_INIT_IDX_N; i++) {
+        uint32_t v = rcv;
+        if (atomic_compare_exchange_strong_explicit(&p->init_idx[i], &v, 0, memory_order_acq_rel,
+                                                    memory_order_acquire))
+            taken = 1;
+    }
+    return taken;
+}
+
+int response_names_init(const proxy_t *p, const awg_profile_t *pr, const uint8_t *pkt, int n,
+                        awg_hp_ks_t *ks) {
+    uint32_t rcv;
+    return awg_response_receiver(p->cfg, pr, pkt, n, ks, &rcv) && init_idx_has(p, rcv);
+}
+
+int response_answers_init(proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n) {
+    if (n != WG_RESP_SIZE) return 0;
+    uint32_t rcv;
+    memcpy(&rcv, wg_resp + 8, 4);
+    const int named = init_idx_take(p, rcv);
+    return mac1_proved || named;
+}
+
 int proxy_run(proxy_t *p) {
     awg_config_t *cfg = p->cfg;
 
@@ -4377,8 +4512,10 @@ int proxy_run(proxy_t *p) {
     int timeout_secs = cfg->timeout > 0 ? cfg->timeout : 180;
     int checks_needed = timeout_secs / 5;
     if (checks_needed < 1) checks_needed = 1;
-    int silent_ticks = 0;      /* consecutive ticks with nothing from the remote */
-    int init_unanswered = 0;   /* ...during which the client asked to handshake */
+    silence_t sil;
+    memset(&sil, 0, sizeof(sil));
+    silence_cfg_t scfg;
+    scfg.checks_needed = checks_needed;
 
     /* Port hopping. When AWG_REMOTE names more than one port, a port that a
      * DPI box has cut must not cost the full AWG_TIMEOUT: three ticks is
@@ -4386,18 +4523,15 @@ int proxy_run(proxy_t *p) {
      * after which the next port gets its turn. A single-port remote keeps the
      * old behaviour exactly — hop_checks stays 0 and the branch is dead. */
 #define PORT_HOP_CHECKS 3
-    int hop_checks = (p->remote_ports.total > 1) ? PORT_HOP_CHECKS : 0;
-    int hop_rounds = 0;
+    scfg.hop_checks = (p->remote_ports.total > 1) ? PORT_HOP_CHECKS : 0;
 
     /* Fallback probing (initiator side of a dual-profile s2s config): after
      * fb_after seconds of the client sending but the remote staying silent,
-     * switch to the other profile and reconnect. Biased to the primary — we
-     * only leave it once it demonstrably fails, and lock onto whichever
-     * profile the remote answers on. */
+     * switch to the other profile and reconnect. */
     int fb_enabled = (cfg->profile_count > 1 && cfg->mode == AWG_MODE_NORMAL);
     int fb_checks = cfg->fb_after > 0 ? cfg->fb_after / 5 : 4;
     if (fb_checks < 1) fb_checks = 1;
-    int fb_silent_count = 0;
+    scfg.fb_checks = fb_enabled ? fb_checks : 0;
 
     /* Periodic DNS re-resolve: hostname remotes only. Reconnect when the
      * current IP disappears from the A records on two consecutive checks
@@ -4489,90 +4623,42 @@ int proxy_run(proxy_t *p) {
                     atomic_store_explicit(&p->wg_probe_since, 0, memory_order_release);
                     listen_disconnect(p);
                 }
-                int had_activity = atomic_exchange_explicit(&p->last_active, 0, memory_order_relaxed);
-                int had_remote_rx = atomic_exchange_explicit(&p->last_remote_rx, 0, memory_order_relaxed);
-                int had_init = atomic_exchange_explicit(&p->client_init, 0, memory_order_relaxed);
+                silence_in_t obs;
+                obs.active = atomic_exchange_explicit(&p->last_active, 0, memory_order_relaxed);
+                obs.rx = atomic_exchange_explicit(&p->last_remote_rx, 0, memory_order_relaxed);
+                obs.resp = atomic_exchange_explicit(&p->last_remote_resp, 0, memory_order_relaxed);
+                obs.init = atomic_exchange_explicit(&p->client_init, 0, memory_order_relaxed);
+                unsigned act = silence_tick(&sil, &obs, &scfg);
 
-                if (fb_enabled) {
-                    if (had_remote_rx) {
-                        fb_silent_count = 0; /* current profile works, stay on it */
-                    } else if (had_activity) {
-                        /* Client sending, remote silent — the other side may be
-                         * on a different profile. Probe by switching. */
-                        if (++fb_silent_count >= fb_checks) {
-                            int next = cfg->active_profile + 1;
-                            if (next >= cfg->profile_count) next = 0;
-                            switch_profile(p, next);
-                            {
-                                char pb[12];
-                                const char *parts[] = { "fallback: remote silent, trying profile stage ",
-                                                        u32_to_str(pb, next) };
-                                log_infon(parts, 2);
-                            }
-                            fb_silent_count = 0;
-                            /* The profile switch reconnects on its own; the
-                             * silence watchdog must not also count this stretch
-                             * against the new profile it has not yet tried. */
-                            silent_ticks = 0;
-                            init_unanswered = 0;
-                            int rfd2 = atomic_load_explicit(&p->remote_fd, memory_order_acquire);
-                            if (rfd2 >= 0) {
-                                atomic_store_explicit(&p->reconnect_needed, 1, memory_order_relaxed);
-                                shutdown(rfd2, SHUT_RDWR);
-                            }
-                        }
+                if (act & SIL_SWITCH_PROFILE) {
+                    /* Client sending, remote silent — the other side may be on a
+                     * different profile. Probe by switching. */
+                    int next = cfg->active_profile + 1;
+                    if (next >= cfg->profile_count) next = 0;
+                    switch_profile(p, next);
+                    char pb[12];
+                    const char *parts[] = { "fallback: remote silent, trying profile stage ",
+                                            u32_to_str(pb, next) };
+                    log_infon(parts, 2);
+                    int rfd2 = atomic_load_explicit(&p->remote_fd, memory_order_acquire);
+                    if (rfd2 >= 0) {
+                        atomic_store_explicit(&p->reconnect_needed, 1, memory_order_relaxed);
+                        shutdown(rfd2, SHUT_RDWR);
                     }
                 }
-
-                /* One counter, driven by the remote's silence alone. The pair it
-                 * replaced each zeroed the other's condition, so any traffic
-                 * sparser than one packet per tick — a 25 s WireGuard keepalive,
-                 * say — kept both pinned near zero and the watchdog never fired
-                 * at all, leaving a wedged tunnel wedged indefinitely.
-                 *
-                 * Silence on its own is not a fault: an established tunnel with
-                 * nothing to carry is legitimately quiet, and keepalives draw no
-                 * reply. A handshake init does — WireGuard answers one whenever
-                 * it can — so an init that goes unanswered for the whole timeout
-                 * is the unambiguous signal that the path, not the traffic, has
-                 * stopped. That is when the run may drop what it learned. */
-                if (had_remote_rx) {
-                    silent_ticks = 0;
-                    init_unanswered = 0;
-                    hop_rounds = 0;
-                } else {
-                    if (had_init) init_unanswered = 1;
-                    if (silent_ticks < checks_needed) silent_ticks++;
-                    if (hop_checks && init_unanswered && silent_ticks >= hop_checks) {
+                if (act & (SIL_HOP | SIL_RECONNECT)) {
+                    if (act & SIL_HOP)
                         log_info("no answer on this port, trying another one");
-                        /* he_reset means "the family we settled on may be the
-                         * dead one" — a verdict that needs a long silence, not
-                         * one short hop. Raise it once per AWG_TIMEOUT worth of
-                         * hops so the hop keeps its own, faster clock. */
-                        if (++hop_rounds * hop_checks >= checks_needed) {
-                            hop_rounds = 0;
-                            atomic_store_explicit(&p->he_reset, 1, memory_order_relaxed);
-                        }
-                        atomic_store_explicit(&p->remote_dead, 1, memory_order_relaxed);
-                        int rfd2 = atomic_load_explicit(&p->remote_fd, memory_order_acquire);
-                        if (rfd2 >= 0) {
-                            atomic_store_explicit(&p->reconnect_needed, 1, memory_order_relaxed);
-                            shutdown(rfd2, SHUT_RDWR);
-                        }
-                        silent_ticks = 0;
-                        init_unanswered = 0;
-                    } else if (silent_ticks >= checks_needed && init_unanswered) {
+                    else
                         log_info("remote silent while the tunnel is handshaking, "
                                  "triggering reconnect");
+                    if (act & SIL_HE_RESET)
                         atomic_store_explicit(&p->he_reset, 1, memory_order_relaxed);
-                        atomic_store_explicit(&p->remote_dead, 1, memory_order_relaxed);
-                        int rfd2 = atomic_load_explicit(&p->remote_fd, memory_order_acquire);
-                        if (rfd2 >= 0) {
-                            atomic_store_explicit(&p->reconnect_needed, 1, memory_order_relaxed);
-                            shutdown(rfd2, SHUT_RDWR);
-                        }
-                        silent_ticks = 0;
-                        init_unanswered = 0;
+                    atomic_store_explicit(&p->remote_dead, 1, memory_order_relaxed);
+                    int rfd2 = atomic_load_explicit(&p->remote_fd, memory_order_acquire);
+                    if (rfd2 >= 0) {
+                        atomic_store_explicit(&p->reconnect_needed, 1, memory_order_relaxed);
+                        shutdown(rfd2, SHUT_RDWR);
                     }
                 }
 

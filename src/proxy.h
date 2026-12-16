@@ -258,6 +258,10 @@ typedef struct {
     uint64_t vol;             /* drawn volume that makes it due, 0 = none */
 } rot_sched_t;
 
+/* Normal mode: how many sender indexes of the client's handshake initiations
+ * are kept, see init_idx_note(). */
+#define AWG_INIT_IDX_N 4
+
 typedef struct {
     /* === Hot fields === */
     awg_config_t *cfg;              /* 8B */
@@ -267,7 +271,7 @@ typedef struct {
     _Atomic int stopped;            /* 4B */
     _Atomic int has_client;         /* 4B */
     _Atomic int last_active;        /* 4B */
-    _Atomic int last_remote_rx;     /* 4B — set when data received from remote */
+    _Atomic int last_remote_rx;     /* 4B — set when data received from remote (normal mode: that parsed as AmneziaWG) */
     _Atomic int client_init;        /* 4B — client sent a WG handshake init */
     _Atomic int he_reset;           /* 4B — drop the learned family on next dial */
     _Atomic int reconnect_needed;   /* 4B */
@@ -478,6 +482,17 @@ typedef struct {
     pthread_t t_tx[2];          /* sender threads (c2s, s2c), same reason */
     _Atomic int tx_up[2];       /* ...and whether each exists */
     _Atomic uint32_t wg_probe_since; /* listen socket connected for that probe, since (s); 0 = no */
+
+    /* Normal mode: the sender indexes of the client's last handshake
+     * initiations. The c2s thread reads them in the clear, as the local
+     * WireGuard wrote them, and is the only one to add; the s2c thread (and the
+     * main thread, for the old socket of a port rotation) read, and spend one
+     * with compare-and-swap when its response is accepted. */
+    _Atomic uint32_t init_idx[AWG_INIT_IDX_N];
+    uint32_t init_idx_pos;
+    /* Normal mode: a handshake response that answers one of the client's
+     * initiations came since the last tick (see response_answers_init). */
+    _Atomic int last_remote_resp;
 } proxy_t;
 
 /* Session table operations */
@@ -727,6 +742,81 @@ int rot_is_due(const rot_cfg_t *c, const rot_sched_t *s, uint32_t now);
  * cannot vouch for a new port, an init only does when the session is alive.
  * Tick arithmetic is unsigned, so the wrap is harmless. */
 int rot_window(const rot_cfg_t *c, uint32_t now, uint32_t busy, uint32_t client, int what);
+
+/* The remote's silence, judged once per 5 s tick of the main loop: the tunnel
+ * dropping what it learned (reconnect), a closed port giving way to the next
+ * (port hopping) and a profile that is never answered giving way to the next
+ * stage of a chain. A datagram only counts as an answer when it parses as
+ * AmneziaWG, and while the client's handshake initiation is unanswered only a
+ * handshake response does. Whatever else the remote sends proves nothing: a
+ * server that shares its port with a website, or a DPI box that answers with
+ * its own datagrams, would keep a wedged tunnel waiting for ever. */
+typedef struct {
+    int silent;        /* consecutive ticks without proof that the remote answers */
+    int unanswered;    /* an initiation went out and no handshake response came since */
+    int hop_rounds;    /* port hops since the last proof */
+    int fb_count;      /* ticks the client sent and the remote did not answer, for the chain */
+} silence_t;
+
+typedef struct {
+    int active;        /* a packet moved either way since the last tick */
+    int rx;            /* the remote sent something that parses (reverse and server mode: anything) */
+    int resp;          /* a handshake response came that answers one of the client's initiations (response_answers_init) */
+    int init;          /* the client sent a handshake initiation */
+} silence_in_t;
+
+typedef struct {
+    int checks_needed; /* AWG_TIMEOUT in ticks */
+    int hop_checks;    /* ticks that make a port give way, 0 = one port, no hopping */
+    int fb_checks;     /* ticks that make a profile give way, 0 = no chain */
+} silence_cfg_t;
+
+enum {
+    SIL_SWITCH_PROFILE = 1,   /* the profile has not been answered: the next stage */
+    SIL_HOP            = 2,   /* no answer on this port: another one */
+    SIL_HE_RESET       = 4,   /* ...and the family settled on may be the dead one */
+    SIL_RECONNECT      = 8,   /* silent for the whole timeout while the tunnel handshakes */
+};
+
+/* One tick: what to do about it, as SIL_* flags. */
+unsigned silence_tick(silence_t *s, const silence_in_t *in, const silence_cfg_t *c);
+
+/* Normal mode: the sender index of a handshake initiation the client sent,
+ * remembered with the last AWG_INIT_IDX_N before it. WireGuard picks a new one
+ * for every initiation, retries included, and the response to it carries it as
+ * its receiver index. 0 is no index. c2s thread only. */
+void init_idx_note(proxy_t *p, uint32_t idx);
+
+/* The response to the initiation came: its index is spent, and the result says
+ * whether it was one of those kept. The receiver index of a transport packet
+ * (and of a cookie reply) of the session that initiation made is the same
+ * number, and where the layout of the profile puts the bytes of a "response"
+ * over them (no header protection, trailers, S2 = S4 - 4 or S2 = S3 - 4) the
+ * index would name every packet of the session whose padding happened to look
+ * like a response's type: about |H2| / 2^32 of the client's whole downstream.
+ * Spent, it names nothing. Compare-and-swap: the s2c thread and the main thread
+ * (the old socket during a port rotation) can both get here, and c2s may be
+ * writing a newer index into the slot. */
+int init_idx_take(proxy_t *p, uint32_t rcv);
+
+/* Does this datagram, as it came off the wire (profile pr, header protection
+ * still on, ks as for transform_inbound_profile), have the size and type of a
+ * handshake response whose receiver index is one of those sender indexes? The
+ * server we dialled wrote it in answer to ours, and no datagram that is not an
+ * answer can carry it (a chance of 2^-32 for each). The transform then takes
+ * it for a response before a cookie reply or transport data it also looks like
+ * (resp_proved). Read-only: the index is spent by init_idx_take() when the
+ * response is accepted. */
+int response_names_init(const proxy_t *p, const awg_profile_t *pr, const uint8_t *pkt, int n,
+                        awg_hp_ks_t *ks);
+
+/* Is this handshake response, as the local WireGuard will read it (type and
+ * sizes of plain WireGuard), the answer to one of the client's initiations?
+ * Its receiver index is one of those sender indexes (spent here), or its MAC1
+ * verified against AWG_CLIENT_PUB (mac1_proved), which fails when the hub does
+ * not rewrite that MAC1 for this client: either counts. Nothing else that
+ * parses as a response is taken for one. */
+int response_answers_init(proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n);
 
 /* Path MTU assumed until the kernel learns a smaller one from ICMP. */
 #define AWG_PATH_MTU 1500
