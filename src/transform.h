@@ -299,6 +299,14 @@ uint8_t *transform_inbound(uint8_t *buf, int n, const awg_config_t *cfg, int *ou
 int awg_rt_proved_handshake(const awg_config_t *cfg, const awg_profile_t *pr,
                             const uint8_t *pkt, int n, uint32_t type_mask);
 
+/* Normal mode: is this datagram from the remote a handshake response of the
+ * profile whose MAC1 verifies against the key of AWG_CLIENT_PUB? That is what
+ * only the server we dialled can send; nothing a website says to a stranger
+ * passes it. 0 without the key (nothing to prove with) and for everything else.
+ * Read-only, so the datagram can still be transformed after. */
+int awg_response_proved(const awg_config_t *cfg, const awg_profile_t *pr,
+                        const uint8_t *pkt, int n, awg_hp_ks_t *ks);
+
 /* Normal mode: a datagram of the size and type of a handshake response of this
  * profile, with header protection off: returns 1 and its receiver index (the
  * sender index of the initiation it answers). The other proof of a response,

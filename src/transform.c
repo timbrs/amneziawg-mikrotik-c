@@ -448,6 +448,21 @@ int awg_rt_proved_handshake(const awg_config_t *cfg, const awg_profile_t *pr,
     return 0;
 }
 
+int awg_response_proved(const awg_config_t *cfg, const awg_profile_t *pr,
+                        const uint8_t *pkt, int n, awg_hp_ks_t *ks) {
+    if (!cfg->mac1key_in || n < 4) return 0;
+    if (!(n == pr->resp_total || (pr->rt && n > pr->resp_total))) return 0;
+    uint32_t type_mask = 0;
+    awg_hp_ks_t local;
+    if (pr->hp_on) {
+        if (n < AWG_HP_MIN_PADDING) return 0;
+        if (!ks) { local.valid = 0; ks = &local; }
+        type_mask = read32_le(hp_recv_ks(cfg, pkt, ks));
+    }
+    return hrange_contains(&pr->h2, read32_le(pkt + pr->s2) ^ type_mask) &&
+           rt_mac1_proves(cfg, pr, pkt, pr->s2, WG_RESP_SIZE, 60);
+}
+
 int awg_response_receiver(const awg_config_t *cfg, const awg_profile_t *pr,
                           const uint8_t *pkt, int n, awg_hp_ks_t *ks, uint32_t *rcv) {
     if (!(n == pr->resp_total || (pr->rt && n > pr->resp_total))) return 0;

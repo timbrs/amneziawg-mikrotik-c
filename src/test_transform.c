@@ -2056,6 +2056,35 @@ static void test_rt_wide_h_init_stays_init(void) {
     }
 }
 
+/* Normal mode: the client's watchdogs wait for a handshake response, and one
+ * counts when its MAC1 verifies with AWG_CLIENT_PUB's key: what a website's
+ * datagram, whatever its bytes, does not pass. */
+static void test_response_proof_is_the_servers_mac1(void) {
+    for (int hp = 0; hp < 2; hp++) {
+        static awg_config_t cfg, nokey;
+        rt_wide_config(&cfg, hp, 1);
+        rt_wide_config(&nokey, hp, 0);
+        const awg_profile_t *pr = config_active_profile(&cfg);
+        uint8_t pkt[AWG_PACKET_BUF_SIZE];
+
+        int n = rt_wire(&cfg, pkt, cfg.s2, WG_RESP_SIZE, 60, cfg.s2 + WG_RESP_SIZE);
+        ASSERT(awg_response_proved(&cfg, pr, pkt, n, NULL));
+        n = rt_wire(&cfg, pkt, cfg.s2, WG_RESP_SIZE, 60, 500);    /* with a tail */
+        ASSERT(awg_response_proved(&cfg, pr, pkt, n, NULL));
+        ASSERT(!awg_response_proved(&nokey, config_active_profile(&nokey), pkt, n, NULL));   /* nothing to prove with */
+
+        pkt[cfg.s2 + 60] ^= 0x01;                                  /* a bit of its MAC1 */
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, n, NULL));
+
+        n = rt_wire(&cfg, pkt, cfg.s1, WG_INIT_SIZE, 116, 500);   /* an initiation is no answer */
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, n, NULL));
+
+        for (int i = 0; i < 1200; i++) pkt[i] = (uint8_t)(i * 31 + 17);   /* bytes that fit every range */
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, 1200, NULL));
+        ASSERT(!awg_response_proved(&cfg, pr, pkt, 3, NULL));
+    }
+}
+
 /* Data must never be taken for a handshake, however its bytes fall. */
 static void test_rt_wide_h_transport_is_not_a_handshake(void) {
     for (int hp = 0; hp < 2; hp++) {
@@ -2376,6 +2405,7 @@ int main(void) {
     RUN_TEST(rt_is_per_profile);
     RUN_TEST(rt_wide_h_response_stays_response);
     RUN_TEST(rt_wide_h_init_stays_init);
+    RUN_TEST(response_proof_is_the_servers_mac1);
     RUN_TEST(rt_wide_h_transport_is_not_a_handshake);
     RUN_TEST(rt_unproved_is_the_last_resort);
     RUN_TEST(a_responses_receiver_index_is_read_through_header_protection);
