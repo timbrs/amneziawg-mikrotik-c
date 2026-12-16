@@ -237,6 +237,22 @@ static void load_cps_stage(int stage, awg_profile_t *pr) {
     }
 }
 
+/* I1-I5 without the AWG_ prefix are not read at all. Say so, otherwise the log
+ * prints "CPS I1-I5: none" and the user thinks the decoys are being sent. */
+static void warn_unprefixed_cps(void) {
+    for (int i = 0; i < 5; i++) {
+        char plain[3] = { 'I', (char)('1' + i), 0 };
+        char prefixed[8];
+        snprintf(prefixed, sizeof(prefixed), "AWG_I%d", i + 1);
+        const char *pv = getenv(plain);
+        const char *av = getenv(prefixed);
+        if (!pv || !pv[0] || (av && av[0])) continue;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "%s is set, but I1-I5 are read as AWG_I1-AWG_I5: it is ignored", plain);
+        log_msg("WARNING: ", msg);
+    }
+}
+
 /* Parse one fallback stage (>=1). Returns 0 if the stage is not configured. */
 static int parse_fb_stage(awg_config_t *cfg, int stage, awg_profile_t *fb) {
     char nb[32];
@@ -500,6 +516,7 @@ int main(void) {
 
     /* Compute derived fields; also mirrors the flat fields into profiles[0] */
     load_cps_stage(0, &cfg->profiles[0]);
+    warn_unprefixed_cps();
     for (int i = 0; i < 5; i++) cfg->cps[i] = cfg->profiles[0].cps[i];
     config_compute(cfg);
 
