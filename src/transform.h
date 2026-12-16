@@ -207,6 +207,13 @@ typedef struct {
     int active_profile;        /* index currently mirrored into the flat fields */
     int max_s4;                /* max S4 across profiles — sizes buffer headroom */
     int fb_after;              /* initiator: seconds of remote silence before probing the next profile */
+
+    /* Server mode: where datagrams that are not AmneziaWG go (AWG_FALLBACK,
+     * "host:port"), NULL = nowhere, they are dropped as before. */
+    const char *fallback;
+    int fallback_max;          /* AWG_FALLBACK_MAX: foreign flows kept at once */
+    int fallback_idle;         /* AWG_FALLBACK_IDLE: seconds of silence before a flow closes */
+    int fallback_hub;          /* AWG_FALLBACK_HUB: the target is the next hub of a chain, which holds the 3x limit itself */
 } awg_config_t;
 
 #define AWG_MODE_NORMAL  0
@@ -276,10 +283,19 @@ uint8_t *transform_outbound_with_mac1(uint8_t *buf, int dataoff, int n,
 /* Transform inbound AWG->WG using an explicit profile. Returns output pointer
  * and length, or NULL if invalid/junk. ks may be NULL; when supplied with
  * ks->valid == 0 it caches the header-protection keystream block so repeated
- * attempts over the profile chain compute ChaCha20 only once. */
+ * attempts over the profile chain compute ChaCha20 only once.
+ *
+ * resp_proved: the caller has proved, by other means than the MAC1 this checks,
+ * that a datagram of the size and type of a handshake response is one (normal
+ * mode: its receiver index is the sender index of one of the client's
+ * initiations, see awg_response_receiver). It is then a response before
+ * anything else it also looks like. Without it, a response whose MAC1 cannot be
+ * verified (a hub that does not hold this client's key) is only the last
+ * resort, and wide H ranges with trailers make a third of such responses pass
+ * for a cookie reply or transport data. 0: no such proof. */
 uint8_t *transform_inbound_profile(uint8_t *buf, int n, const awg_config_t *cfg,
                                    const awg_profile_t *pr, awg_hp_ks_t *ks,
-                                   int *out_len);
+                                   int resp_proved, int *out_len);
 
 /* Same, on the active profile. */
 uint8_t *transform_inbound(uint8_t *buf, int n, const awg_config_t *cfg, int *out_len);
@@ -289,6 +305,43 @@ uint8_t *transform_inbound(uint8_t *buf, int n, const awg_config_t *cfg, int *ou
  * Nothing in the packet is changed. */
 int awg_rt_proved_handshake(const awg_config_t *cfg, const awg_profile_t *pr,
                             const uint8_t *pkt, int n, uint32_t type_mask);
+
+/* Normal mode: is this datagram from the remote a handshake response of the
+ * profile whose MAC1 verifies against the key of AWG_CLIENT_PUB? That is what
+ * only the server we dialled can send; nothing a website says to a stranger
+ * passes it. 0 without the key (nothing to prove with) and for everything else.
+ * Read-only, so the datagram can still be transformed after. */
+int awg_response_proved(const awg_config_t *cfg, const awg_profile_t *pr,
+                        const uint8_t *pkt, int n, awg_hp_ks_t *ks);
+
+/* Normal mode: a datagram of the size and type of a handshake response of this
+ * profile, with header protection off: returns 1 and its receiver index (the
+ * sender index of the initiation it answers). The other proof of a response,
+ * for a hub whose MAC1 cannot be verified: the caller compares the index with
+ * those of the client's initiations. 0 for anything that is not such a
+ * candidate. Read-only. */
+int awg_response_receiver(const awg_config_t *cfg, const awg_profile_t *pr,
+                          const uint8_t *pkt, int n, awg_hp_ks_t *ks, uint32_t *rcv);
+/* What a datagram from a source with no session could be under one profile,
+ * for the server's fallback (AWG_FALLBACK). Read-only: the packet is not
+ * touched, so a datagram that turns out not to be ours can go on as it came. */
+typedef struct {
+    int init;           /* a handshake initiation whose MAC1 checks out */
+    uint8_t mac1[16];   /* ...and its MAC1 as the transform writes it, after the type is put
+                         * back: unique to one real initiation (a fresh ephemeral key and
+                         * timestamp), and what a copy of it shares with the original. Set
+                         * with init */
+    uint32_t sidx;      /* ...and its sender index, the one the session is filed under. Set
+                         * with init */
+    int nridx;          /* receiver indexes found below */
+    uint32_t ridx[3];   /* ...of a transport packet, a cookie reply and a response,
+                         * as the sender's WireGuard wrote them (header protection
+                         * already taken off): the sessions a packet may belong to */
+} awg_probe_t;
+
+/* ks caches the header-protection keystream across the profiles of a chain. */
+void awg_probe_inbound(const awg_config_t *cfg, const awg_profile_t *pr,
+                       const uint8_t *pkt, int n, awg_hp_ks_t *ks, awg_probe_t *out);
 
 /* Header-protection keystream block for a received packet (nonce = first 12
  * bytes). Cached in ks. */

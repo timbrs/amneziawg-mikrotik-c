@@ -2,11 +2,11 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 IMAGE_NAME = awg-proxy
 BUILD_DIR = ../builds
 
-SRCS = src/main.c src/proxy.c src/transform.c src/blake2s.c src/chacha20.c src/cps.c src/fastrand.c src/base64.c src/log.c
+SRCS = src/main.c src/proxy.c src/fallback.c src/transform.c src/blake2s.c src/chacha20.c src/cps.c src/fastrand.c src/base64.c src/log.c
 CFLAGS = -O2 -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -ffunction-sections -fdata-sections -flto -DVERSION=\"$(VERSION)\"
 LDFLAGS = -static -Wl,--gc-sections -flto -s -lpthread
 
-.PHONY: build clean test test-blake2s test-chacha20 test-cps test-transform test-base64 test-session test-dns test-state test-gro test-gso test-mtu test-perf test-rotate test-stress \
+.PHONY: build clean test test-blake2s test-chacha20 test-cps test-transform test-base64 test-session test-dns test-state test-gro test-gso test-mtu test-perf test-rotate test-response test-silence test-fallback test-stress \
 	docker-arm64 docker-arm docker-armv5 docker-amd64 docker-all \
 	docker-arm64-7.20-docker docker-arm-7.20-docker docker-armv5-7.20-docker docker-amd64-7.20-docker docker-all-7.20-docker
 
@@ -17,7 +17,7 @@ build:
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(IMAGE_NAME) $(SRCS)
 
-test: test-blake2s test-chacha20 test-cps test-transform test-base64 test-session test-dns test-state test-gro test-gso test-mtu test-perf test-rotate
+test: test-blake2s test-chacha20 test-cps test-transform test-base64 test-session test-dns test-state test-gro test-gso test-mtu test-perf test-rotate test-response test-silence test-fallback
 	@echo "All tests passed"
 
 test-blake2s: src/test_blake2s.c $(TEST_SRCS)
@@ -44,19 +44,19 @@ test-session: src/test_session.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_session $^
 	/tmp/test_session
 
-test-dns: src/test_dns.c src/proxy.c $(TEST_SRCS)
+test-dns: src/test_dns.c src/proxy.c src/fallback.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_dns $^ -lpthread
 	/tmp/test_dns
 
-test-state: src/test_state.c src/proxy.c $(TEST_SRCS)
+test-state: src/test_state.c src/proxy.c src/fallback.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_state $^ -lpthread
 	/tmp/test_state
 
-test-gro: src/test_gro.c src/proxy.c $(TEST_SRCS)
+test-gro: src/test_gro.c src/proxy.c src/fallback.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_gro $^ -lpthread
 	/tmp/test_gro
 
-test-gso: src/test_gso.c src/proxy.c $(TEST_SRCS)
+test-gso: src/test_gso.c src/proxy.c src/fallback.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_gso $^ -lpthread
 	/tmp/test_gso
 
@@ -64,13 +64,25 @@ test-mtu: src/test_mtu.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_mtu $^
 	/tmp/test_mtu
 
-test-perf: src/test_perf.c src/proxy.c $(TEST_SRCS)
+test-perf: src/test_perf.c src/proxy.c src/fallback.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_perf $^ -lpthread
 	/tmp/test_perf
 
-test-rotate: src/test_rotate.c src/proxy.c $(TEST_SRCS)
+test-rotate: src/test_rotate.c src/proxy.c src/fallback.c $(TEST_SRCS)
 	$(CC) $(TEST_CFLAGS) -o /tmp/test_rotate $^ -lpthread
 	/tmp/test_rotate
+
+test-response: src/test_response.c src/proxy.c src/fallback.c $(TEST_SRCS)
+	$(CC) $(TEST_CFLAGS) -o /tmp/test_response $^ -lpthread
+	/tmp/test_response
+
+test-silence: src/test_silence.c src/proxy.c src/fallback.c $(TEST_SRCS)
+	$(CC) $(TEST_CFLAGS) -o /tmp/test_silence $^ -lpthread
+	/tmp/test_silence
+
+test-fallback: src/test_fallback.c src/proxy.c src/fallback.c $(TEST_SRCS)
+	$(CC) $(TEST_CFLAGS) -o /tmp/test_fallback $^ -lpthread
+	/tmp/test_fallback
 
 # Stress test — manual only, NOT part of `make test` or CI
 test-stress: src/test_stress.c build

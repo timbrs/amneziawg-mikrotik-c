@@ -1,4 +1,5 @@
 #include "proxy.h"
+#include "fallback.h"
 #include "cps.h"
 #include "log.h"
 #include "base64.h"
@@ -33,6 +34,19 @@ static uint32_t parse_uint32(const char *s) {
     uint32_t v = 0;
     while (*s >= '0' && *s <= '9') { v = v * 10 + (uint32_t)(*s - '0'); s++; }
     return v;
+}
+
+/* A whole decimal number within [lo, hi], else -1: a typo in a limit is an
+ * error, not a quiet default. */
+static int parse_limit(const char *s, int lo, int hi) {
+    long v = 0;
+    if (!*s) return -1;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return -1;
+        v = v * 10 + (*s - '0');
+        if (v > hi) return -1;
+    }
+    return v < lo ? -1 : (int)v;
 }
 
 /* Parse "MIN-MAX" or "VALUE" into hrange_t */
@@ -496,6 +510,32 @@ int main(void) {
         const char *cfg_err = NULL;
         if (config_validate(cfg, &cfg_err) < 0)
             fatal(cfg_err);
+    }
+
+    /* Server mode: where datagrams go that are not AmneziaWG. Unset, they are
+     * dropped, exactly as before. The limits are only read with a target. */
+    cfg->fallback_max = FB_DEFAULT_MAX;
+    cfg->fallback_idle = FB_DEFAULT_IDLE;
+    if ((v = getenv("AWG_FALLBACK")) && v[0]) {
+        char fbhost[256];
+        uint16_t fbport;
+        if (parse_host_port(v, fbhost, sizeof(fbhost), &fbport) < 0 || !fbhost[0] || !fbport)
+            fatal("AWG_FALLBACK: expected host:port");
+        cfg->fallback = v;
+        if ((v = getenv("AWG_FALLBACK_MAX")) && v[0] &&
+            (cfg->fallback_max = parse_limit(v, 1, FB_MAX_LIMIT)) < 0)
+            fatal("AWG_FALLBACK_MAX: must be a number from 1 to 65535");
+        if ((v = getenv("AWG_FALLBACK_IDLE")) && v[0] &&
+            (cfg->fallback_idle = parse_limit(v, 1, FB_IDLE_LIMIT)) < 0)
+            fatal("AWG_FALLBACK_IDLE: must be a number of seconds from 1 to 86400");
+    }
+    /* The target is the next hub of a chain, not a site: its answers go back as
+     * they are, and the last stage holds the limit. Exactly on or off: a typo
+     * here would leave a reflector or a throttled tunnel. Read without a target
+     * too, so that proxy_init can say it is ignored. */
+    if ((v = getenv("AWG_FALLBACK_HUB")) && v[0]) {
+        if (!strcmp(v, "on")) cfg->fallback_hub = 1;
+        else if (strcmp(v, "off")) fatal("AWG_FALLBACK_HUB: must be on or off");
     }
 
     /* Compute derived fields; also mirrors the flat fields into profiles[0] */
