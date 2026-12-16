@@ -3261,6 +3261,11 @@ static void *c2s_thread_normal(void *arg) {
                     /* Every init, not just the first: this is what tells the
                      * watchdog the tunnel is trying to come up rather than
                      * merely sitting idle. */
+                    if (n >= 8) {
+                        uint32_t sidx;
+                        memcpy(&sidx, data + 4, 4);
+                        init_idx_note(p, sidx);
+                    }
                     atomic_store_explicit(&p->client_init, 1, memory_order_relaxed);
                     if (!atomic_exchange_explicit(&p->fe_init_seen, 1, memory_order_relaxed)) {
                         char nb[12];
@@ -3434,7 +3439,7 @@ static void *c2s_thread_reverse(void *arg) {
             }
 
             int out_len;
-            uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, &out_len);
+            uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, 0, &out_len);
             if (!out && multi) {
                 /* Backward compat: the peer may be on another stage of the
                  * chain (an old v1/v2 site talking to a v3 config). Walk the
@@ -3443,7 +3448,7 @@ static void *c2s_thread_reverse(void *arg) {
                 for (int k = 0; k < cfg->profile_count; k++) {
                     if (k == prof) continue;
                     out = transform_inbound_profile(pkt, n, cfg, &cfg->profiles[k],
-                                                    &ks, &out_len);
+                                                    &ks, 0, &out_len);
                     if (!out) continue;
                     prof = k;
                     pr = &cfg->profiles[k];
@@ -3528,7 +3533,8 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
                 h ^= mask;
             }
             if (hrange_contains(&cfg->h4, h) &&
-                !(cfg->rt && awg_rt_proved_handshake(cfg, config_active_profile(cfg), pkt, n, mask))) {
+                !(cfg->rt && (awg_rt_proved_handshake(cfg, config_active_profile(cfg), pkt, n, mask) ||
+                              response_names_init(p, config_active_profile(cfg), pkt, n, &ks)))) {
                 if (kstream)
                     chacha20_xor_ks(pkt + s4, kstream, AWG_HP_TRANSPORT_HDR);
                 uint32_t wt = WG_TRANSPORT_DATA;
@@ -3547,9 +3553,14 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
     }
 
     /* Slow path: handshake or unknown */
+    const awg_profile_t *pr = config_active_profile(cfg);
+    /* A hub that cannot make the MAC1 verify for this client still answers
+     * with a response that names the client's initiation; that settles what the
+     * datagram is before the lookalikes (a cookie reply, transport data) that
+     * wide H ranges with trailers make of a third of such responses. */
+    const int named = response_names_init(p, pr, pkt, n, &ks);
     int out_len;
-    uint8_t *out = transform_inbound_profile(pkt, n, cfg, config_active_profile(cfg),
-                                             &ks, &out_len);
+    uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, named, &out_len);
     if (!out) {
         log_debug("s2c: junk packet dropped");
         return 0;
@@ -3568,6 +3579,12 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
         char nb[12];
         const char *parts[] = { "s2c: handshake type=", type_str, " size=", u32_to_str(nb, out_len) };
         log_debugn(parts, 4);
+    }
+    /* The answer to our initiation came: its index is spent. */
+    if (mtype == WG_HANDSHAKE_RESPONSE && out_len == WG_RESP_SIZE) {
+        uint32_t rcv;
+        memcpy(&rcv, out + 8, 4);
+        init_idx_take(p, rcv);
     }
     if (mtype == WG_HANDSHAKE_RESPONSE &&
         !atomic_exchange_explicit(&p->fe_resp_received, 1, memory_order_relaxed)) {
@@ -4261,6 +4278,36 @@ static void sp_tick(proxy_t *p, spin_ctl_t *c) {
         c->idx = next;
         atomic_store_explicit(&p->spin_us, sp_ladder[next], memory_order_relaxed);
     }
+}
+
+void init_idx_note(proxy_t *p, uint32_t idx) {
+    if (!idx) return;
+    atomic_store_explicit(&p->init_idx[p->init_idx_pos++ % AWG_INIT_IDX_N], idx, memory_order_release);
+}
+
+static int init_idx_has(const proxy_t *p, uint32_t rcv) {
+    if (!rcv) return 0;
+    for (int i = 0; i < AWG_INIT_IDX_N; i++)
+        if (atomic_load_explicit(&p->init_idx[i], memory_order_acquire) == rcv) return 1;
+    return 0;
+}
+
+int init_idx_take(proxy_t *p, uint32_t rcv) {
+    if (!rcv) return 0;
+    int taken = 0;
+    for (int i = 0; i < AWG_INIT_IDX_N; i++) {
+        uint32_t v = rcv;
+        if (atomic_compare_exchange_strong_explicit(&p->init_idx[i], &v, 0, memory_order_acq_rel,
+                                                    memory_order_acquire))
+            taken = 1;
+    }
+    return taken;
+}
+
+int response_names_init(const proxy_t *p, const awg_profile_t *pr, const uint8_t *pkt, int n,
+                        awg_hp_ks_t *ks) {
+    uint32_t rcv;
+    return awg_response_receiver(p->cfg, pr, pkt, n, ks, &rcv) && init_idx_has(p, rcv);
 }
 
 int proxy_run(proxy_t *p) {
