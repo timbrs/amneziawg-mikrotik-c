@@ -1126,8 +1126,10 @@ static void test_a_refused_flow_pushes_nobody_out(void) {
 
 /* ---- what the backend sees ---- */
 
-/* On 127.0.0.0/8 each source IP reaches the backend from an address of its
- * own, so what it keeps per address (tokens, rate limits, logs) is per source. */
+/* On 127.0.0.0/8 each source address (IP and port) reaches the backend from an
+ * address of its own, so what it keeps per address (tokens, rate limits, logs)
+ * is per source. A chain of hubs on loopback must not give every stranger the
+ * address of the hub in front of it. */
 static void test_each_source_reaches_a_loopback_backend_from_its_own_address(void) {
     rig_t r;
     ASSERT_EQ(rig_start(&r, 16, 600), 0);
@@ -1143,12 +1145,12 @@ static void test_each_source_reaches_a_loopback_backend_from_its_own_address(voi
         seen[i] = ip;
         for (int j = 0; j < i; j++) ASSERT(seen[j] != ip);
     }
-    /* The same IP on another port: the same address, a socket of its own. */
+    /* The same IP on another port: another address, another flow. */
     cliaddr_t again = fake_ip(0x0A010000u, 5001);
     relay_at(&r, &again, "hello", 5);
     struct sockaddr_storage from;
     ASSERT_EQ(backend_drain(&r, &from), 1);
-    ASSERT_EQ(ntohl(((const struct sockaddr_in *)&from)->sin_addr.s_addr), seen[0]);
+    ASSERT(ntohl(((const struct sockaddr_in *)&from)->sin_addr.s_addr) != seen[0]);
     rig_stop(&r);
 }
 
@@ -1167,6 +1169,22 @@ static void test_the_loopback_address_of_a_source_is_keyed(void) {
         rig_stop(&r);
     }
     ASSERT(ip[0] != ip[1]);
+
+    /* Within one process the address is stable for a source and differs between
+     * ports of one IP: a token from one is no good for the other. */
+    rig_t r;
+    ASSERT_EQ(rig_start(&r, 8, 600), 0);
+    uint32_t same[3];
+    for (int k = 0; k < 3; k++) {
+        cliaddr_t a = fake_ip(0x0A020002u, (uint16_t)(5000 + (k == 2 ? 1 : 0)));
+        relay_at(&r, &a, "hello", 0);
+        struct sockaddr_storage from;
+        ASSERT_EQ(backend_drain(&r, &from), 1);
+        same[k] = ntohl(((const struct sockaddr_in *)&from)->sin_addr.s_addr);
+    }
+    ASSERT_EQ(same[0], same[1]);
+    ASSERT(same[0] != same[2]);
+    rig_stop(&r);
 }
 
 /* A backend the sources cannot be told apart at: what it answers a source that
@@ -2010,6 +2028,40 @@ static void test_a_hub_behind_is_not_held_to_the_limit(void) {
     conv_stop(&c);
 }
 
+/* A hub does not give a new flow a local port it has just closed: the next hub
+ * may still hold that flow, already confirmed, and a stranger would inherit
+ * the confirmation. The port becomes usable again after twice the idle time. */
+static void test_a_hub_does_not_take_a_freed_port_back_at_once(void) {
+    rig_t r;
+    if (rig_start6h(&r, 8, 60, 1) != 0) {         /* no IPv6 loopback here */
+        rig_abort(&r);
+        return;
+    }
+    cliaddr_t a = fake_addr(7100);
+    relay_at(&r, &a, "x", 0);
+    const fb_flow_t *f = find_flow(&r, &a);
+    ASSERT(f != NULL);
+    uint16_t port = f->be_lport;
+    ASSERT(port != 0);
+    idle_for(&r, 61000);                          /* the flow closes */
+    ASSERT(find_flow(&r, &a) == NULL);
+
+    /* A real socket on the very port the hub has just freed. */
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    ASSERT(s >= 0);
+    struct sockaddr_in6 addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_loopback;
+    addr.sin6_port = htons(port);
+    ASSERT_EQ(bind(s, (struct sockaddr *)&addr, sizeof(addr)), 0);
+    ASSERT_EQ(fb_flow_port_ok(r.p->fb, s, r.now), 0);
+    idle_for(&r, 121000);                         /* past twice the idle time */
+    ASSERT_EQ(fb_flow_port_ok(r.p->fb, s, r.now), 1);
+    close(s);
+    rig_stop(&r);
+}
+
 int main(void) {
     printf("=== fallback tests ===\n");
     RUN_TEST(probe_accepts_a_valid_initiation);
@@ -2072,5 +2124,6 @@ int main(void) {
     RUN_TEST(the_stamp_of_a_failed_lookup_is_the_clock_itself);
     RUN_TEST(without_the_flag_the_answers_of_a_hub_are_held_like_a_sites);
     RUN_TEST(a_hub_behind_is_not_held_to_the_limit);
+    RUN_TEST(a_hub_does_not_take_a_freed_port_back_at_once);
     TEST_MAIN_END();
 }

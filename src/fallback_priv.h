@@ -51,6 +51,8 @@
 #define FB_SUMMARY_MS     300000u
 #define FB_RESOLVE_GAP_MS 5000   /* a name that did not resolve is tried again after this */
 #define FB_FD_RESERVE     64     /* descriptors the rest of the proxy needs */
+#define FB_QUIET_PORTS    64     /* local ports a hub gave up: a new flow does not take one back for 2x idle */
+#define FB_PORT_ATTEMPTS  6      /* sockets to try before accepting a port that was just freed */
 #define FB_FLOW_RCVBUF    (1 << 20)   /* what a backend's answers may queue while this thread is elsewhere */
 #define FB_EV_WAKE        0xFFFFFFFFu
 
@@ -76,6 +78,7 @@ typedef struct {
 typedef struct {
     cliaddr_t src;
     int fd;
+    uint16_t be_lport;         /* local port of the backend socket: a hub does not give it back at once */
     uint8_t state;             /* FB_FREE, FB_PROBATION, FB_PROTECTED, FB_DRAINING */
     uint8_t cap;               /* the backend cannot tell this source from the others: hold its answers to 3x what the source sent... */
     uint8_t answered;          /* ...an answer has gone to the source... */
@@ -118,7 +121,10 @@ struct awg_fb {
     int bind_said;             /* a flow could not get its own loopback address, told once */
     int perip;                 /* the backend is on 127.0.0.0/8: each source reaches it from an address of its own */
     int hub;                   /* the backend is the next hub of a chain: it holds the limit itself, nothing is held here */
-    uint8_t bind_key[32];      /* which: a keyed hash of the source's IP */
+    uint8_t bind_key[32];      /* which: a keyed hash of the source's IP and port */
+    uint16_t quiet_port[FB_QUIET_PORTS];   /* hub only: local ports of flows just closed... */
+    uint64_t quiet_at[FB_QUIET_PORTS];     /* ...and when they were closed (ms) */
+    uint32_t quiet_pos;
     uint64_t be_try_ms;
 
     int max;
@@ -168,5 +174,9 @@ struct awg_fb {
 };
 
 typedef struct awg_fb awg_fb_t;
+
+/* Test seam: whether a socket to the backend may be used for a new flow (a hub
+ * does not take back a local port it closed less than 2x idle ago). */
+int fb_flow_port_ok(const awg_fb_t *fb, int fd, uint64_t now);
 
 #endif

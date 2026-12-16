@@ -17,6 +17,8 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 
+static void fb_port_note(awg_fb_t *fb, uint16_t port, uint64_t now);
+
 static uint64_t fb_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -620,6 +622,7 @@ static void flow_close(awg_fb_t *fb, fb_flow_t *f, int why, uint64_t now) {
     } else if (why == FB_CLOSE_IDLE) {
         fb->st.expired++;
     }
+    if (fb->hub) fb_port_note(fb, f->be_lport, now);
     close(f->fd);
     f->fd = -1;
     f->state = FB_FREE;
@@ -726,20 +729,24 @@ static int bucket_take(awg_fb_t *fb, uint64_t now) {
 }
 
 /* A backend on 127.0.0.0/8 can tell its sources apart if each comes from an
- * address of its own: 127.x.y.z out of a keyed hash of the source's IP (not its
- * port). Then what a QUIC server keeps per address — validation tokens, rate
+ * address of its own: 127.x.y.z out of a keyed hash of the source's IP and
+ * port. Then what a QUIC server keeps per address — validation tokens, rate
  * limits, logs — is kept per source again, and a token is no good for any other
- * source. The key keeps an outsider from picking an address that lands on
- * someone else's. */
+ * source. The port is in the hash because a chain of hubs on loopback would
+ * otherwise give every stranger the address of the hub in front of it, and a
+ * token from one would free them all. The key keeps an outsider from picking
+ * an address that lands on someone else's. */
 static int fb_bind_source(const awg_fb_t *fb, int fd, const cliaddr_t *src) {
-    uint8_t in[16], mac[16];
+    uint8_t in[18], mac[16];
     size_t len;
     if (src->sa.sa_family == AF_INET6) {
         memcpy(in, &src->v6.sin6_addr, 16);
-        len = 16;
+        memcpy(in + 16, &src->v6.sin6_port, 2);
+        len = 18;
     } else {
         memcpy(in, &src->v4.sin_addr, 4);
-        len = 4;
+        memcpy(in + 4, &src->v4.sin_port, 2);
+        len = 6;
     }
     blake2s_128mac(fb->bind_key, in, len, mac);
     uint32_t v = ((uint32_t)mac[0] << 16) | ((uint32_t)mac[1] << 8) | mac[2];
@@ -750,6 +757,77 @@ static int fb_bind_source(const awg_fb_t *fb, int fd, const cliaddr_t *src) {
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(0x7F000000u | v);
     return bind(fd, (struct sockaddr *)&a, sizeof(a));
+}
+
+/* The local port of a flow's backend socket, 0 if it cannot be told. */
+static uint16_t fb_local_port(int fd) {
+    struct sockaddr_storage a;
+    socklen_t l = sizeof(a);
+    if (getsockname(fd, (struct sockaddr *)&a, &l) < 0) return 0;
+    if (a.ss_family == AF_INET) return ntohs(((const struct sockaddr_in *)&a)->sin_port);
+    if (a.ss_family == AF_INET6) return ntohs(((const struct sockaddr_in6 *)&a)->sin6_port);
+    return 0;
+}
+
+/* A hub must not take back a local port it has just given up. The next hub
+ * keys its flows by the address it sees, and its own flow on that port may
+ * still be alive and already confirmed: a stranger who got the port would
+ * inherit that confirmation, and the last stage would stop holding him. So a
+ * freed port stays quiet for twice the idle time. */
+static int fb_port_quiet(const awg_fb_t *fb, uint16_t port, uint64_t now) {
+    if (!port) return 0;
+    for (uint32_t i = 0; i < FB_QUIET_PORTS; i++) {
+        if (fb->quiet_port[i] == port && now >= fb->quiet_at[i] &&
+            now - fb->quiet_at[i] < 2 * fb->idle_ms)
+            return 1;
+    }
+    return 0;
+}
+
+static void fb_port_note(awg_fb_t *fb, uint16_t port, uint64_t now) {
+    if (!port) return;
+    uint32_t i = fb->quiet_pos++ % FB_QUIET_PORTS;
+    fb->quiet_port[i] = port;
+    fb->quiet_at[i] = now;
+}
+
+int fb_flow_port_ok(const awg_fb_t *fb, int fd, uint64_t now) {
+    return !fb_port_quiet(fb, fb_local_port(fd), now);
+}
+
+/* One socket to the backend, with its receive buffer and, on loopback, an
+ * address of the source's own. own_addr says whether that address is there. */
+static int flow_socket(awg_fb_t *fb, const cliaddr_t *src, int *own_addr, uint64_t now) {
+    *own_addr = 0;
+    int fd = socket(fb->be.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0 && (errno == EMFILE || errno == ENFILE) && (fb->probation.tail || fb->protect.tail || fb->draining.head)) {
+        flow_evict(fb, now);
+        fd = socket(fb->be.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    }
+    if (fd < 0) return -1;
+    int rb = FB_FLOW_RCVBUF;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rb, sizeof(rb)) < 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
+    if (fb->perip) {
+        if (fb_bind_source(fb, fd, src) == 0) {
+            *own_addr = 1;
+        } else if (!fb->bind_said) {
+            fb->bind_said = 1;
+            if (fb->hub)
+                log_error2("fallback: cannot give a flow a loopback address of its own, "
+                           "the hub behind sees one address for every source: ", strerror(errno));
+            else
+                log_error2("fallback: cannot give a flow a loopback address of its own, "
+                           "its answers are held to 3 times what its source sent: ", strerror(errno));
+        }
+    }
+    if (connect(fd, (struct sockaddr *)&fb->be, fb->be_len) < 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
 }
 
 static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
@@ -783,35 +861,17 @@ static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
     }
     if (fb->nflows >= (uint32_t)fb->max) flow_evict(fb, now);
 
-    int fd = socket(fb->be.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 && (errno == EMFILE || errno == ENFILE) && (fb->probation.tail || fb->protect.tail || fb->draining.head)) {
-        flow_evict(fb, now);
-        fd = socket(fb->be.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    }
-    if (fd >= 0) {
-        int rb = FB_FLOW_RCVBUF;
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rb, sizeof(rb)) < 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
-    }
-    int own_addr = 0;
-    if (fd >= 0 && fb->perip) {
-        if (fb_bind_source(fb, fd, src) == 0) {
-            own_addr = 1;
-        } else if (!fb->bind_said) {
-            fb->bind_said = 1;
-            if (fb->hub)
-                log_error2("fallback: cannot give a flow a loopback address of its own, "
-                           "the hub behind sees one address for every source: ", strerror(errno));
-            else
-                log_error2("fallback: cannot give a flow a loopback address of its own, "
-                           "its answers are held to 3 times what its source sent: ", strerror(errno));
-        }
-    }
-    if (fd >= 0 && connect(fd, (struct sockaddr *)&fb->be, fb->be_len) < 0) {
-        int e = errno;
+    int fd = -1, own_addr = 0;
+    uint16_t lport = 0;
+    for (int attempt = 0; attempt < FB_PORT_ATTEMPTS; attempt++) {
+        fd = flow_socket(fb, src, &own_addr, now);
+        if (fd < 0) break;
+        lport = fb_local_port(fd);
+        /* Last attempt: take what the kernel gives rather than drop the source. */
+        if (!fb->hub || attempt == FB_PORT_ATTEMPTS - 1 || fb_flow_port_ok(fb, fd, now))
+            break;
         close(fd);
         fd = -1;
-        errno = e;
     }
     if (fd < 0) {
         fb->st.dropped++;
@@ -826,6 +886,7 @@ static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
     memset(f, 0, sizeof(*f));
     f->src = *src;
     f->fd = fd;
+    f->be_lport = lport;
     f->state = FB_PROBATION;
     /* Held to what a QUIC server would send an unverified address, unless the
      * backend tells the sources apart (a loopback address of each own) or is the
@@ -906,9 +967,11 @@ static void flow_handover(awg_fb_t *fb, const cliaddr_t *src, uint64_t now) {
  * never names, so that everything its tunnel carries afterwards would sit under
  * the limit for good (3 times what the client sent: for a download, a few per
  * cent of it). The last stage, the hub that talks to the site, holds the limit
- * for each flow, and a stranger has one flow in every stage, so what it holds
- * is the limit for that stranger; the stages in front pass the answers back as
- * they are. */
+ * for each flow. Every stage keys its flows by the source address it sees, and
+ * a hub does not take back a local port it closed less than twice the idle time
+ * ago (fb_port_note/fb_flow_port_ok): the next stage's flow on that port may
+ * still be alive and confirmed, and a stranger must not inherit it. The stages
+ * in front pass the answers back as they are. */
 
 static void flow_learn_scid(fb_flow_t *f, const uint8_t *scid, int slen) {
     if (slen < FB_SCID_MIN) return;
