@@ -1,4 +1,5 @@
 #include "proxy.h"
+#include "fallback.h"
 #include "cps.h"
 #include "log.h"
 #include <string.h>
@@ -2032,6 +2033,15 @@ int proxy_init(proxy_t *p, awg_config_t *cfg,
     /* Init GRO state */
     init_gro_state(p);
 
+    if (cfg->fallback) {
+        if (cfg->mode != AWG_MODE_SERVER)
+            log_info("AWG_FALLBACK ignored: only AWG_MODE=server has strangers to serve");
+        else if (fb_init(p) < 0)
+            return -1;
+    } else if (cfg->fallback_hub) {
+        log_info("AWG_FALLBACK_HUB ignored: AWG_FALLBACK is not set");
+    }
+
     return 0;
 }
 
@@ -3342,6 +3352,8 @@ static void *c2s_thread_reverse(void *arg) {
     proxy_t *p = (proxy_t *)arg;
     awg_config_t *cfg = p->cfg;
     int server_mode = (cfg->mode == AWG_MODE_SERVER);
+    /* Set up before the threads start and never changed: off is one test per datagram. */
+    proxy_t *const fbp = (server_mode && p->fb) ? p : NULL;
     set_thread_affinity(cfg->cpu_c2s, "c2s");
     set_thread_rt(cfg->rt_prio, "c2s");
     int prev_nrecv = BATCH_SIZE;
@@ -3368,17 +3380,42 @@ static void *c2s_thread_reverse(void *arg) {
             note_client_addr(p, &p->recv_c2s.addrs[0]);
 
         int remote_fd = atomic_load_explicit(&p->remote_fd, memory_order_acquire);
-        if (remote_fd < 0) continue;
+        /* With a fallback the strangers in this batch are still served while
+         * the WireGuard leg reconnects. */
+        if (remote_fd < 0 && !fbp) continue;
 
         /* Transform inbound (AWG→WG) and forward to WG server */
         int nsend = 0;
         const int multi = (cfg->profile_count > 1);
+        /* The source last found to hold a session, for this batch. AF_UNSPEC
+         * matches nothing: cliaddr_eq() compares the family first. */
+        cliaddr_t last_client;
+        last_client.sa.sa_family = AF_UNSPEC;
 
         for (int i = 0; i < nrecv; i++) {
             int n = (int)p->recv_c2s.msgs[i].msg_len;
             if (n <= 0) continue;
 
             uint8_t *pkt = p->recv_c2s.bufs[i];
+
+            /* Whose is it? A source with a live session keeps today's handling
+             * whatever it sends, decoys and junk included, and costs one
+             * comparison with the source before it. Any other source is a
+             * client only while it speaks AmneziaWG: the rest is a stranger's
+             * and leaves for the fallback, untouched. */
+            if (fbp) {
+                const cliaddr_t *from = &p->recv_c2s.addrs[i];
+                if (!cliaddr_eq(from, &last_client)) {
+                    if (fb_known(p, from)) {
+                        last_client = *from;
+                    } else if (!fb_ours(p, pkt, n)) {
+                        if (!(p->recv_c2s.msgs[i].msg_hdr.msg_flags & MSG_TRUNC))
+                            fb_relay(p, from, pkt, n);
+                        continue;
+                    }
+                }
+                if (remote_fd < 0) continue;
+            }
             /* Server mode with a chain: each client keeps its own profile, so
              * clients on different AWG versions never override each other. */
             int prof = (multi && server_mode) ? profile_for_addr(p, &p->recv_c2s.addrs[i])
@@ -3419,8 +3456,19 @@ static void *c2s_thread_reverse(void *arg) {
                             uint64_t ctr;
                             memcpy(&sidx, pkt + s4 + 4, 4);
                             memcpy(&ctr, pkt + s4 + 8, 8);
-                            if (session_follow_client(p, sidx, &p->recv_c2s.addrs[i], ctr))
+                            session_entry_t *moved =
+                                session_follow_client(p, sidx, &p->recv_c2s.addrs[i], ctr);
+                            if (moved) {
                                 log_client_moved(&p->recv_c2s.addrs[i], &moved_said);
+                                if (fbp) fb_known_note(p, &p->recv_c2s.addrs[i], moved);
+                            } else if (fbp && !cliaddr_eq(&p->recv_c2s.addrs[i], &last_client)) {
+                                /* Ours without being known: a copy of the
+                                 * client's initiation moved its session here
+                                 * (Happy Eyeballs on a hub with both address
+                                 * families), and the copy did not make it a
+                                 * client. Its own transport does. */
+                                fb_known_note_session(p, &p->recv_c2s.addrs[i], sidx);
+                            }
                         }
 
                         p->send_c2s.iovecs[nsend].iov_base = pkt + s4;
@@ -3482,6 +3530,14 @@ static void *c2s_thread_reverse(void *arg) {
                         session_set_server_index(p, e, sidx);
                     }
                     if (multi) profile_remember(p, &p->recv_c2s.addrs[i], prof);
+                    /* A byte-exact copy of an accepted initiation is not a
+                     * client's, however it got here (fb_ours lets one through
+                     * only as the client's own replay on its other address
+                     * family, while WireGuard has not answered): it does not
+                     * make its source a client, and is remembered once. */
+                    if (fbp && (msg_type != WG_HANDSHAKE_INIT ||
+                                fb_init_note(p, out + 116, sender_idx)))
+                        fb_known_note(p, &p->recv_c2s.addrs[i], e);
                     log_debug("c2s: server: recorded handshake sender_index");
                 }
             }
@@ -3495,6 +3551,7 @@ static void *c2s_thread_reverse(void *arg) {
             send_batch_remote(p, remote_fd, p->send_c2s.msgs,
                               p->send_c2s.iovecs, nsend);
         }
+        if (fbp) fb_kick(p);
     }
 
     return NULL;
@@ -3650,6 +3707,14 @@ static inline int process_s2c_pkt_reverse(proxy_t *p, uint8_t *base, uint8_t *pk
             memcpy(&recv_idx, pkt + 4, 4);
             dest_entry = session_get_entry(p, recv_idx);
         } else if (msg_type == WG_HANDSHAKE_INIT && n == WG_INIT_SIZE) {
+            /* The response, or the cookie reply, that answers this init
+             * carries its sender index: with AWG_FALLBACK it is how a client
+             * that moved is told from a stranger. */
+            if (p->fb) {
+                uint32_t init_idx;
+                memcpy(&init_idx, pkt + 4, 4);
+                fb_note_server_init(p, init_idx);
+            }
             /* Server-initiated handshake: no receiver_index to look up. Its
              * MAC1 is keyed on the client's static key, so the peer list names
              * the target — the sole-client fallback below only ever worked for
@@ -4501,6 +4566,13 @@ int proxy_run(proxy_t *p) {
     ev.data.fd = p->timer_fd;
     epoll_ctl(epfd, EPOLL_CTL_ADD, p->timer_fd, &ev);
 
+    /* The fallback first: c2s hands it datagrams from its first batch on. */
+    pthread_t t_fb = 0;
+    if (p->fb && pthread_create(&t_fb, NULL, fb_thread, p) != 0) {
+        log_error("fallback thread failed");
+        return -1;
+    }
+
     /* Launch s2c and c2s threads. s2c first: c2s may need to move it, see
      * wg_core_watch_step(). */
     pthread_t t_c2s, t_s2c;
@@ -4817,9 +4889,14 @@ int proxy_run(proxy_t *p) {
     rfd = atomic_load_explicit(&p->remote_fd2, memory_order_acquire);
     if (rfd >= 0)
         shutdown(rfd, SHUT_RDWR);
+    if (p->fb) fb_wake(p);
 
     pthread_join(t_c2s, NULL);
     pthread_join(t_s2c, NULL);
+    if (p->fb) {
+        pthread_join(t_fb, NULL);
+        fb_free(p);
+    }
 
     /* Only now: a move under way in the c2s thread may still have opened the
      * old port's socket and added it to the epoll. */

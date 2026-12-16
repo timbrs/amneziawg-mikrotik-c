@@ -59,6 +59,8 @@ static inline int cliaddr_eq(const cliaddr_t *a, const cliaddr_t *b) {
            a->v4.sin_addr.s_addr == b->v4.sin_addr.s_addr;
 }
 
+struct awg_fb;   /* server fallback, see fallback.h */
+
 /* One batch as read, and the same batch ready to go out. addrs are filled
  * only where the leg needs them (unconnected socket, server mode). */
 typedef struct {
@@ -493,6 +495,9 @@ typedef struct {
     /* Normal mode: a handshake response that answers one of the client's
      * initiations came since the last tick (see response_answers_init). */
     _Atomic int last_remote_resp;
+    /* Server mode with AWG_FALLBACK: where datagrams that are not ours go.
+     * NULL = off, and then nothing reads it but one test per batch. */
+    struct awg_fb *fb;
 } proxy_t;
 
 /* Session table operations */
@@ -661,30 +666,32 @@ static inline session_entry_t *session_get_by_server_index(proxy_t *p,
  * counter that leaps further ahead than SESSION_CTR_LEAP is not believed, so a
  * forged one cannot lock the client out for longer than the session lives.
  *
- * Returns 1 when the address changed. The c2s thread is the only writer of
- * addr and of the counter; a reply read mid-update may go out once to a
+ * Returns the entry whose address changed, NULL when nothing moved. The entry
+ * is handed back because looking it up again afterwards is not safe: the s2c
+ * thread can overwrite or drop it in between. The c2s thread is the only writer
+ * of addr and of the counter; a reply read mid-update may go out once to a
  * half-written address, as with any in-place update of this table. */
 #define SESSION_CTR_LEAP (1ULL << 24)
 
-static inline int session_follow_client(proxy_t *p, uint32_t sidx,
-                                        const cliaddr_t *from, uint64_t ctr) {
+static inline session_entry_t *session_follow_client(proxy_t *p, uint32_t sidx,
+                                                     const cliaddr_t *from, uint64_t ctr) {
     session_entry_t *e = session_get_by_server_index(p, sidx);
-    if (!e) return 0;
+    if (!e) return NULL;
     if (e->ctr_sidx != sidx) {      /* a new session in this entry */
         e->ctr_sidx = sidx;
         e->ctr_next = 0;
     }
     uint64_t next = e->ctr_next;
     if (next && (ctr < next || ctr - next > SESSION_CTR_LEAP))
-        return 0;                   /* a duplicate, a straggler or a forgery */
+        return NULL;                /* a duplicate, a straggler or a forgery */
     e->ctr_next = ctr + 1;
-    if (cliaddr_eq(&e->addr, from)) return 0;
+    if (cliaddr_eq(&e->addr, from)) return NULL;
     cliaddr_t old = e->addr;
     for (int i = 0; i < SESSION_TABLE_SIZE; i++)
         if (atomic_load_explicit(&p->sessions[i].valid, memory_order_acquire) &&
             cliaddr_eq(&p->sessions[i].addr, &old))
             p->sessions[i].addr = *from;
-    return 1;
+    return e;
 }
 
 /* Re-check DNS records (A and AAAA) for host: 0 = cur still present,
