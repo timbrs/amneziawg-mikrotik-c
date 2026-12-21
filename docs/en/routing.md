@@ -120,6 +120,39 @@ The setting is router-wide, not per list, so:
 Too large a value keeps stale CDN addresses around and can pull unrelated traffic into the
 tunnel, so 10–30 minutes is a sensible ceiling.
 
+## DoH for the Whole Router
+
+In the "all non-RU traffic" scenario a site may fail to open although the tunnel
+is up: the router asks for its address over plain DNS, and a plain answer can be
+forged on the way. On a live router `www.youtube.com` came back as `NXDOMAIN`
+over UDP while the same servers returned the addresses over HTTPS. The DoH
+provider you picked does not help here: it only answers for the services ticked
+under "Exclude from tunnel". The **"Use DoH for every DNS query of the router"**
+box sets `/ip/dns use-doh-server` with certificate verification: every query of
+the router goes to that provider over HTTPS, directly and independently of the
+tunnel.
+
+The setting is router-wide, so, like `address-list-extra-time`:
+
+- it is applied **only** if the router has no DoH server yet — a value someone
+  else set is left alone, and the script says so in its output;
+- the uninstall script clears it **only** if this installation switched it on
+  and the address has not been changed since.
+
+Right after the switch the script asks the provider for one name. If there is no
+answer, it puts DNS back as it was and prints
+[WARNING: no answer over DoH](troubleshooting.md#warning-no-answer-over-doh):
+RouterOS does not trust every provider's certificate. If the provider stops
+answering later, the router does not switch to the plain DNS servers by itself.
+Bring them back with `/ip/dns/set use-doh-server="" verify-doh-cert=no`.
+Certificate verification needs a correct clock: if the router stays off for
+long, give it time servers by IP rather than by name.
+
+On an existing installation the box has no effect: DoH is cleared by the
+uninstall script, which comes from step 1 and does not update itself. To switch
+it on, or to change the provider, uninstall and install again. Devices with
+their own DNS (DoH in the browser, Android Private DNS) are not covered.
+
 ## Address-List Based Routing (Advanced)
 
 For selective traffic routing through the tunnel, use routing tables and mangle rules.

@@ -275,6 +275,36 @@ script,error RU list: download failed and no cached file available
 
 В логе должно появиться `RU list: fresh version imported`.
 
+## WARNING: no answer over DoH
+
+Сценарий «Весь не-РФ трафик через туннель» с галочкой «Включить DoH для всех
+DNS-запросов роутера». Скрипт маршрутизации пишет:
+
+```
+WARNING: no answer over DoH from https://cloudflare-dns.com/dns-query
+  DoH for the whole router is NOT enabled - router DNS is left as it was.
+```
+
+DoH на весь роутер не включён, DNS роутера работает как до запуска скрипта.
+Причина — в логе роутера, `/log/print where topics~"dns"`:
+
+- `DoH server connection error: SSL: ssl: no trusted CA certificate found (6)` —
+  RouterOS не доверяет сертификату провайдера: его корневого сертификата нет во
+  встроенном хранилище.
+- `DoH server connection error: while reading - Connection reset by peer` или
+  `while sending - Broken pipe` — провайдер принимает только HTTP/2, а в DoH
+  RouterOS он появился в 7.23, и только на arm64 и x86.
+
+Кто проходит проверку, зависит от сертификатов провайдера и версии RouterOS и
+со временем меняется. На 21 декабря 2026 на CHR без загруженных вручную
+сертификатов: на 7.25.3 проходили Google, Quad9 и Яндекс, на 7.20.8 — только
+Google, на 7.19.6 и 7.18.2 — никто. Cloudflare не проходил ни на одной.
+
+Через того же провайдера идут и домены сервисов, отмеченных в «Исключить из
+туннеля», поэтому, пока RouterOS до него не достучится, они не резолвятся
+совсем. Удалите установку (`/system/script/run awg-proxy-1-uninstall`), выберите
+в конфигураторе другого провайдера и поставьте заново.
+
 ## Список RU-адресов не загружается после перезагрузки
 
 При использовании сценария "Весь не-РФ трафик через туннель" список RU-адресов может не загружаться автоматически после перезагрузки роутера. Типичные причины:
