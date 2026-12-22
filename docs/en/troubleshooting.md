@@ -278,6 +278,36 @@ Then start the update:
 
 The log should show `RU list: fresh version imported`.
 
+## WARNING: no answer over DoH
+
+The "All non-RU traffic through tunnel" scenario with the "Use DoH for every DNS
+query of the router" box ticked. The routing script prints:
+
+```
+WARNING: no answer over DoH from https://cloudflare-dns.com/dns-query
+  DoH for the whole router is NOT enabled - router DNS is left as it was.
+```
+
+Router-wide DoH is not enabled, and the router's DNS works as it did before the
+script ran. The reason is in the router log, `/log/print where topics~"dns"`:
+
+- `DoH server connection error: SSL: ssl: no trusted CA certificate found (6)` —
+  RouterOS does not trust the provider's certificate: its root is not in the
+  built-in store.
+- `DoH server connection error: while reading - Connection reset by peer` or
+  `while sending - Broken pipe` — the provider only takes HTTP/2, which RouterOS
+  DoH has since 7.23, and only on arm64 and x86.
+
+Who passes the check depends on the provider's certificates and on the RouterOS
+version, and changes over time. As of 21 December 2026, on CHR with no manually
+imported certificates: Google, Quad9 and Yandex passed on 7.25.3, only Google on
+7.20.8, nobody on 7.19.6 and 7.18.2. Cloudflare passed on none.
+
+The domains of the services ticked under "Exclude from tunnel" go through the
+same provider, so while RouterOS cannot get through to it they do not resolve at
+all. Uninstall (`/system/script/run awg-proxy-1-uninstall`), pick another
+provider in the configurator and install again.
+
 ## RU address list not loading after reboot
 
 When using the "All non-RU traffic through tunnel" scenario, the RU address list may not load automatically after a router reboot. Common causes:

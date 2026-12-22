@@ -187,6 +187,9 @@ const OPTIONS = [
           ui.choose('doh-fwd', '__custom');
           ui.type('doh-custom-url', v);
       } },
+    { name: 'router-doh', bool: true, modes: CONF, scenarios: ['non-ru'],
+      help: 'use the DoH forwarder for every DNS query of the router, not only for the services kept off the tunnel (/ip/dns use-doh-server)',
+      apply: ui => ui.check('routerdoh-enable', true) },
     { name: 'dns', arg: 'IP',
       help: 'DNS the container resolves the endpoint with (AWG_DNS). Needed for a hostname endpoint unless the config has a public DNS',
       apply: (ui, v, mode) => ui.type(mode === 'site-to-site' ? 's2s-dns' : mode === 'server' ? 'srv-dns' : 'awg-dns', v) },

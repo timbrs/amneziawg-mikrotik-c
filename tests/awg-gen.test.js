@@ -159,10 +159,10 @@ check('tunnel only, USB, own prefix, offline, English',
             .pick('prefix-select', '__custom').type('prefix-custom', 'awg-office').box('#offline-enable', true).generate(),
       { offline: 'offline-output', install: 'output', uninstall: 'uninstall-output' });
 
-check('all non-RU traffic, exclusions, DoH, PPPoE',
-      ['--scenario', 'non-ru', '--exclude', 'steam,epic', '--doh', 'quad9', '--no-netwatch', '--path-mtu', '1492'], AWG,
+check('all non-RU traffic, exclusions, DoH for the whole router, PPPoE',
+      ['--scenario', 'non-ru', '--exclude', 'steam,epic', '--doh', 'quad9', '--router-doh', '--no-netwatch', '--path-mtu', '1492'], AWG,
       p => p.type('conf-input', AWG).radio('scenario', 'non-ru').box('input[name="excl"][value="epic"]', true)
-            .radio('doh-fwd', 'Quad9').box('#netwatch-enable', false).type('path-mtu', '1492').generate(),
+            .radio('doh-fwd', 'Quad9').box('#routerdoh-enable', true).box('#netwatch-enable', false).type('path-mtu', '1492').generate(),
       { install: 'output', routing: 'routing-output', uninstall: 'uninstall-output' });
 
 check('picked services, own domain, every tuning knob',

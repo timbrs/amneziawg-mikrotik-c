@@ -1117,6 +1117,11 @@
             </div>
             <input type="text" id="doh-custom-url" placeholder="https://your-dns/dns-query or IP" style="display:none;margin-top:6px;width:100%">
             <div class="hint" data-i18n="dohHint">All services will use this DNS-over-HTTPS (DoH) provider for domain resolution.</div>
+            <div id="routerdoh-row" class="warp-adv" style="display:none;margin-top:10px">
+                <label><input type="checkbox" id="routerdoh-enable">
+                <span data-i18n="routerDohLabel">Use DoH for every DNS query of the router</span></label>
+                <div class="hint" data-i18n="routerDohHint">Sets <code>/ip/dns use-doh-server</code>: every DNS query of the router goes to the provider picked above over HTTPS, with certificate verification. Without it only the services ticked below under &ldquo;Exclude from tunnel&rdquo; are resolved through that provider; every other name goes out as plain DNS, a plain answer can be forged on the way, and then a site does not open although the tunnel is up. This is a <strong>router-wide</strong> setting: it is only applied if the router has no DoH server yet, and the uninstall script only clears it if this installation switched it on. If the provider does not answer when it is switched on, the script puts DNS back as it was and says so. If it stops answering later, the router does not switch to plain DNS by itself.</div>
+            </div>
         </div>
         <div id="services-panel" class="scenario-panel">
             <div class="scenario-panel-header">
@@ -1585,6 +1590,8 @@
             mtuNotePath: 'The WireGuard MTU is lowered to fit the underlay path MTU of',
             extraTimeLabel: 'Hold DNS address-list entries past their TTL',
             extraTimeHint: 'Sets /ip/dns address-list-extra-time. Services behind Cloudflare and other CDNs hand out very short TTLs, so an address can drop out of the list while the browser is still using it and the connection leaves the tunnel. This is a router-wide DNS setting, not a per-list one: it is only applied if the router still has the default 0s, and the uninstall script only resets it if it is still exactly the value set here.',
+            routerDohLabel: 'Use DoH for every DNS query of the router',
+            routerDohHint: 'Sets /ip/dns use-doh-server: every DNS query of the router goes to the provider picked above over HTTPS, with certificate verification. Without it only the services ticked below under "Exclude from tunnel" are resolved through that provider; every other name goes out as plain DNS, a plain answer can be forged on the way, and then a site does not open although the tunnel is up. This is a router-wide setting: it is only applied if the router has no DoH server yet, and the uninstall script only clears it if this installation switched it on. If the provider does not answer when it is switched on, the script puts DNS back as it was and says so. If it stops answering later, the router does not switch to plain DNS by itself.',
             offlineLabel: 'Offline mode',
             offlineHint: 'Adds a step 0 to the output: a script that changes nothing and prints exactly which files to download and where to put them. Download them elsewhere, upload them to the router, then run the install. Nothing is fetched from GitHub — no registry pull, no release download, and the RU list stops waiting a minute for a name that will never resolve.',
             offlineTitle: 'Step 0: What to download',
@@ -1870,6 +1877,8 @@
             mtuNotePath: 'MTU WireGuard понижен, чтобы уложиться в MTU нижележащего канала',
             extraTimeLabel: 'Держать записи DNS address-list дольше TTL',
             extraTimeHint: 'Задаёт /ip/dns address-list-extra-time. У сервисов за Cloudflare и другими CDN очень короткий TTL, поэтому адрес успевает выпасть из списка, пока браузер им ещё пользуется, и соединение уходит мимо туннеля. Это настройка на весь роутер, а не на конкретный список: она применяется, только если там всё ещё дефолтные 0s, а скрипт удаления сбрасывает её, только если значение осталось ровно тем, что задано здесь.',
+            routerDohLabel: 'Включить DoH для всех DNS-запросов роутера',
+            routerDohHint: 'Задаёт /ip/dns use-doh-server: все DNS-запросы роутера идут выбранному выше провайдеру по HTTPS, с проверкой сертификата. Без галочки через него резолвятся только сервисы, отмеченные ниже в «Исключить из туннеля», а остальные имена роутер спрашивает открытым DNS; такой ответ могут подменить по дороге, и сайт не откроется, хотя туннель работает. Это настройка на весь роутер: она применяется, только если DoH на роутере ещё не настроен, а скрипт удаления снимает её, только если её включила эта установка. Если провайдер при включении не ответил, скрипт возвращает DNS как было и пишет об этом. Если он перестанет отвечать позже, роутер сам на обычный DNS не переключится.',
             offlineLabel: 'Офлайн-режим',
             offlineHint: 'Добавляет в вывод шаг 0: скрипт, который ничего не меняет и печатает, какие именно файлы скачать и куда их положить. Скачайте их там, где есть доступ, загрузите на роутер и только потом запускайте установку. С GitHub ничего не качается — ни образ из реестра, ни релизный архив, а обновление RU-списка перестаёт ждать минуту имя, которое всё равно не зарезолвится.',
             offlineTitle: 'Шаг 0: что скачать',
@@ -2350,6 +2359,107 @@
             indent + ':if ([/ip/dns/get address-list-extra-time] = ' + v + ') do={',
             indent + '  /ip/dns/set address-list-extra-time=0s',
             indent + '}'
+        ];
+    }
+
+    // /ip dns use-doh-server sends every name the router itself resolves to one
+    // DoH server. In the non-RU scenario the forwarder picked in the panel only
+    // sees the services excluded from the tunnel: every other name still leaves
+    // as plain DNS, and a plain answer can be written by anyone on the way. On a
+    // live router www.youtube.com came back NXDOMAIN over UDP from 1.1.1.1 and
+    // 8.8.8.8 alike, while the same servers gave the addresses over HTTPS.
+    //
+    // A catch-all entry into the same forwarder (type=FWD regexp=".*") would
+    // need no router-wide setting at all, but FWD entries are matched top down:
+    // on 7.25.3 every one added after it - a later exclusion, another tunnel's
+    // DNS routing, the user's own split DNS - silently stopped working.
+    // use-doh-server does not care about the order.
+    //
+    // A router-wide setting, so the rule is that of address-list-extra-time
+    // above (#49): only touched while it is still off, and only taken back if
+    // it is still ours. Three things extra-time can do without:
+    //
+    // - A check. With DoH on, RouterOS never falls back to the plain servers,
+    //   and its built-in root store is short: in December 2026 it rejected
+    //   Cloudflare, and before 7.20 everyone. So the script resolves one name
+    //   right after the switch and takes the setting back if there is no
+    //   answer. A cached name would answer without asking the server, hence the
+    //   look into the cache first; flushing it would empty every DNS-fed address
+    //   list on the router.
+    // - A marker. "Still ours" cannot be read off the value: anyone sets
+    //   https://dns.google/dns-query by hand, and so does a second tunnel. The
+    //   URL goes into a script that is never run, much as the standalone install
+    //   keeps the previous DNS servers, and the uninstall script compares with
+    //   it. In its body, not its comment: the uninstall scripts sweep by
+    //   comment, and a tunnel named "dns" would take the marker away.
+    // - A look into the uninstall script. It comes from the install step and
+    //   never updates itself, so a routing script generated later, with the box
+    //   newly ticked, would switch on what nothing switches off.
+    function routerDohEnabled() {
+        var el = document.getElementById('routerdoh-enable');
+        return !!(el && el.checked);
+    }
+
+    function routerDohSetLines(prefix, fwd) {
+        if (!routerDohEnabled()) return [];
+        if (!fwd.isDoH) {
+            return ['# NOTE: router-wide DoH skipped - ' + fwd.addr + ' is a plain DNS address, not a DoH URL'];
+        }
+        var mark = prefix + '-router-doh';
+        return [
+            '# Router-wide DoH: every name this router resolves, not only the services excluded from the tunnel.',
+            '# Only touched while DoH is still off, and taken back if the server does not answer.',
+            '{',
+            '  :local cur [/ip/dns/get use-doh-server]',
+            '  :local undo ""',
+            '  :do { :set undo [/system/script/get [find where name=' + prefix + '-uninstall] source] } on-error={}',
+            '  :if ($cur != "") do={',
+            '    :put ("DNS use-doh-server is already " . $cur . " - left alone")',
+            '  } else={',
+            '    :if ([:typeof [:find $undo "' + mark + '"]] = "nil") do={',
+            '      :put "NOTE: DoH for the whole router is NOT enabled - the uninstall script on this"',
+            '      :put "  router was made without this option and would not take it back."',
+            '      :put "  Uninstall and install again to switch it on."',
+            '    } else={',
+            '      :local probe "example.com"',
+            '      :if ([:len [/ip/dns/cache/find where name=$probe]] > 0) do={ :set probe "example.org" }',
+            '      :local ok false',
+            '      :do {',
+            '        /system/script/remove [find where name=' + mark + ']',
+            '        /system/script/add name=' + mark + ' source="' + fwd.doh + '"',
+            '        /ip/dns/set use-doh-server="' + fwd.doh + '" verify-doh-cert=yes',
+            '        :resolve $probe',
+            '        :set ok true',
+            '      } on-error={}',
+            '      :if ($ok) do={',
+            '        :put "DoH is on for the whole router: ' + fwd.doh + '"',
+            '      } else={',
+            '        /ip/dns/set use-doh-server="" verify-doh-cert=no',
+            '        :do { /system/script/remove [find where name=' + mark + '] } on-error={}',
+            '        :put "WARNING: no answer over DoH from ' + fwd.doh + '"',
+            '        :put "  DoH for the whole router is NOT enabled - router DNS is left as it was."',
+            '        :put "  The reason is in the log: /log/print where topics~\\"dns\\""',
+            '        :put "  RouterOS cannot use this provider, so the services excluded from the tunnel"',
+            '        :put "  will not resolve through it either. Run the uninstall script, pick another"',
+            '        :put "  DNS forwarder in the configurator and install again."',
+            '      }',
+            '    }',
+            '  }',
+            '}'
+        ];
+    }
+
+    // Only undo our own change, and only if it is still ours. No marker, nothing
+    // to undo: the :do block stops at the first line.
+    function routerDohResetLines(prefix, indent) {
+        if (!routerDohEnabled()) return [];
+        var mark = prefix + '-router-doh';
+        return [
+            indent + ':do {',
+            indent + '  :local doh [/system/script/get [find where name=' + mark + '] source]',
+            indent + '  :if ([/ip/dns/get use-doh-server] = $doh) do={ /ip/dns/set use-doh-server="" verify-doh-cert=no }',
+            indent + '  /system/script/remove [find where name=' + mark + ']',
+            indent + '} on-error={}'
         ];
     }
 
@@ -3299,6 +3409,7 @@
         if (mode === 'server' || mode === 'site-to-site') return;
         var s = getScenario();
         document.getElementById('doh-panel').style.display = (s === 'dns-fwd' || s === 'non-ru') ? 'block' : 'none';
+        document.getElementById('routerdoh-row').style.display = s === 'non-ru' ? 'block' : 'none';
         document.getElementById('services-panel').style.display = s === 'dns-fwd' ? 'block' : 'none';
         document.getElementById('exclusions-panel').style.display = s === 'non-ru' ? 'block' : 'none';
         document.getElementById('fasttrack-warn').style.display = (s === 'dns-fwd' || s === 'non-ru') ? 'block' : 'none';
@@ -3738,6 +3849,7 @@
             lines.push('# Custom DNS static entry');
             lines.push(':do { /ip/dns/static/add address=' + fwd.addr + ' comment="' + prefix + '-dns-fwd" name=' + fwd.name + ' type=A } on-error={}');
         }
+        lines = lines.concat(routerDohSetLines(prefix, fwd));
         if (exclusionKeys.length > 0) {
             lines.push('# FWD entries for exclusions');
             lines = lines.concat(buildFwdEntries(prefix, exclusionKeys, EXCLUSIONS, fwd.name));
@@ -4332,6 +4444,8 @@
         src.push('/system/script/add name=' + prefix + '-uninstall comment=' + prefix + ' source={');
         src.push('  :put "Uninstallimg AmneziaWG..."');
         src.push('  :log info "Uninstallimg AmneziaWG..."');
+        // DoH goes first: the static entries its hostname resolves from are removed further down.
+        if (scenario === 'non-ru') src = src.concat(routerDohResetLines(prefix, '  '));
         if (hasDNS) {
             src.push('  :local prevDNS ""');
             src.push('  :do { :set prevDNS [/container/envs/get [find where list="' + prefix + '-env" key="AWG_PREV_DNS"] value] } on-error={}');
@@ -4441,6 +4555,8 @@
         src.push('/system/script/add name=' + prefix + '-uninstall comment=' + prefix + ' source={');
         src.push('  :put "Uninstalling AmneziaWG Standalone..."');
         src.push('  :log info "Uninstalling AmneziaWG Standalone..."');
+        // DoH goes first: the static entries its hostname resolves from are removed further down.
+        if (scenario === 'non-ru') src = src.concat(routerDohResetLines(prefix, '  '));
         if (hasDNS) {
             src.push('  :local prevDNS ""');
             src.push('  :do { :set prevDNS [/system/script/get [find where name=' + prefix + '-prev-dns] comment] } on-error={}');
@@ -7501,6 +7617,7 @@
         document.getElementById('storage-custom').value = '';
         document.getElementById('prefix-select').value = 'awg-proxy-1';
         document.getElementById('netwatch-enable').checked = true;
+        document.getElementById('routerdoh-enable').checked = false;
         document.getElementById('df-enable').checked = false;
         document.getElementById('autoupdate-enable').checked = true;
         document.getElementById('ipv6-enable').checked = false;
