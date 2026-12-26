@@ -1979,9 +1979,9 @@ int proxy_init(proxy_t *p, awg_config_t *cfg,
      * and server modes never reach the auto_src_port branch below anyway: it
      * lives in c2s_thread_normal(), so for them local_port has always been 0. */
 
-    /* Init PRNG: 8 bytes of seed, then the 32-byte key for the I-packet and
-     * junk bytes. */
-    struct { uint64_t seed; uint8_t key[32]; } rnd;
+    /* Init PRNG: 8 bytes of seed, then the 32-byte keys: one for the I-packet,
+     * junk and transport padding bytes, one for handshake padding. */
+    struct { uint64_t seed; uint8_t key[32]; uint8_t pad_key[32]; } rnd;
     int ufd = open("/dev/urandom", O_RDONLY);
     int got = ufd >= 0 ? (int)read(ufd, &rnd, sizeof(rnd)) : -1;
     if (ufd >= 0) close(ufd);
@@ -1998,6 +1998,9 @@ int proxy_init(proxy_t *p, awg_config_t *cfg,
     fastrand_init(&p->rng_s2c, seed ^ 0xBF58476D1CE4E5B9ULL);
     csprng_init(&p->cs_c2s, rnd.key, 1);
     csprng_init(&p->cs_s2c, rnd.key, 2);
+    csprng_pool_init(&p->pad_c2s, &p->cs_c2s);
+    csprng_pool_init(&p->pad_s2c, &p->cs_s2c);
+    memcpy(cfg->pad_key, rnd.pad_key, sizeof(cfg->pad_key));
 
     /* Pre-allocate junk buffers */
     if (cfg->jc > 0 && cfg->jmax > 0) {
@@ -3225,7 +3228,7 @@ static void *c2s_thread_normal(void *arg) {
                     int total = n;
                     if (s4 > 0) {
                         base = data - s4;
-                        fastrand_fill(&p->rng_c2s, base, (size_t)s4);
+                        csprng_pool_fill(&p->pad_c2s, base, (size_t)s4);
                         total = s4 + n;
                     }
                     if (hp)
@@ -3676,7 +3679,7 @@ static inline int process_s2c_pkt_reverse(proxy_t *p, uint8_t *base, uint8_t *pk
             int total = n;
             if (pr->s4 > 0 && prefix >= pr->s4) {
                 out = pkt - pr->s4;
-                fastrand_fill(&p->rng_s2c, out, (size_t)pr->s4);
+                csprng_pool_fill(&p->pad_s2c, out, (size_t)pr->s4);
                 total = pr->s4 + n;
                 if (pr->hp_on)
                     chacha20_xor(cfg->hp_key, out, pkt, AWG_HP_TRANSPORT_HDR);

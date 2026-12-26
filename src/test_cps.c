@@ -339,6 +339,27 @@ static void test_random_not_self_predicting(void) {
     }
 }
 
+static void test_random_does_not_repeat_after_counter_wrap(void) {
+    static const uint8_t key[32] = { 3 };
+    csprng_t r;
+    csprng_pool_t pool;
+    uint8_t first[64], wrapped[64], pooled[600], direct[1024];
+
+    csprng_init(&r, key, 1);
+    csprng_fill(&r, first, sizeof(first));
+    r.ctr = UINT32_MAX;
+    csprng_fill(&r, wrapped, sizeof(wrapped));
+    ASSERT(memcmp(first, wrapped, sizeof(first)) != 0);
+
+    csprng_init(&r, key, 1);
+    csprng_fill(&r, direct, sizeof(direct));
+    csprng_init(&r, key, 1);
+    csprng_pool_init(&pool, &r);
+    csprng_pool_fill(&pool, pooled, 7);
+    csprng_pool_fill(&pool, pooled + 7, sizeof(pooled) - 7);
+    ASSERT_MEM_EQ(pooled, direct, sizeof(pooled));
+}
+
 /* Every letter turns up: rejection sampling must not cut off the tail of the
  * alphabet the way a careless bound would. */
 static void test_randchars_cover_alphabet(void) {
@@ -401,6 +422,7 @@ int main(void) {
     RUN_TEST(timestamp_big_endian);
     RUN_TEST(random_from_caller_rng);
     RUN_TEST(random_not_self_predicting);
+    RUN_TEST(random_does_not_repeat_after_counter_wrap);
     RUN_TEST(randchars_cover_alphabet);
     RUN_TEST(warp_quic_template);
     TEST_MAIN_END();
