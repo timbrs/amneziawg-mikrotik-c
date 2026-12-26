@@ -50,6 +50,10 @@ int config_validate_profile(const awg_profile_t *pr, const char **err_msg) {
             return -1;
         }
     }
+    if (pr->rt == AWG_RT_ALL && !pr->hp_on) {
+        *err_msg = "AWG_RANDOM_TRAILERS: all requires AWG_HEADER_PROTECTION_KEY";
+        return -1;
+    }
     if (hrange_overlaps(&pr->h1, &pr->h2) ||
         hrange_overlaps(&pr->h1, &pr->h3) ||
         hrange_overlaps(&pr->h1, &pr->h4) ||
@@ -68,7 +72,7 @@ int config_validate(const awg_config_t *cfg, const char **err_msg) {
     awg_profile_t pr = {
         .s1 = cfg->s1, .s2 = cfg->s2, .s3 = cfg->s3, .s4 = cfg->s4,
         .h1 = cfg->h1, .h2 = cfg->h2, .h3 = cfg->h3, .h4 = cfg->h4,
-        .hp_on = cfg->hp_on,
+        .hp_on = cfg->hp_on, .rt = cfg->rt,
     };
     /* The junk buffer is sized jc * jmax, so an inverted range is a buffer
      * overrun waiting to happen rather than a harmless typo. */
@@ -83,6 +87,7 @@ void config_compute_profile(awg_profile_t *pr) {
     pr->h4_fixed = pr->h4.min;
     pr->h4_noop = (pr->h4.min == WG_TRANSPORT_DATA &&
                    pr->h4.max == WG_TRANSPORT_DATA && pr->s4 == 0 && !pr->hp_on);
+    pr->data_tail_max = pr->rt == AWG_RT_ALL ? h4_longest_tail(&pr->h4) : 0;
     pr->init_total = pr->s1 + WG_INIT_SIZE;
     pr->resp_total = pr->s2 + WG_RESP_SIZE;
     pr->cookie_total = pr->s3 + WG_COOKIE_SIZE;
@@ -100,6 +105,7 @@ void config_snapshot_profile(const awg_config_t *cfg, awg_profile_t *pr) {
     for (int i = 0; i < 5; i++) pr->cps[i] = cfg->cps[i];
     pr->hp_on = cfg->hp_on;
     pr->rt = cfg->rt;
+    pr->data_tail_max = cfg->data_tail_max;
     pr->h4_fixed = cfg->h4_fixed;
     pr->h4_noop = cfg->h4_noop;
     pr->init_total = cfg->init_total;
@@ -115,6 +121,7 @@ void config_apply_profile(awg_config_t *cfg, int idx) {
     for (int i = 0; i < 5; i++) cfg->cps[i] = pr->cps[i];
     cfg->hp_on = pr->hp_on;
     cfg->rt = pr->rt;
+    cfg->data_tail_max = pr->data_tail_max;
     cfg->h4_fixed = pr->h4_fixed;
     cfg->h4_noop = pr->h4_noop;
     cfg->init_total = pr->init_total;
@@ -151,9 +158,10 @@ void config_compute(awg_config_t *cfg) {
     awg_profile_t pr = {
         .s1 = cfg->s1, .s2 = cfg->s2, .s3 = cfg->s3, .s4 = cfg->s4,
         .h1 = cfg->h1, .h2 = cfg->h2, .h3 = cfg->h3, .h4 = cfg->h4,
-        .hp_on = cfg->hp_on,
+        .hp_on = cfg->hp_on, .rt = cfg->rt,
     };
     config_compute_profile(&pr);
+    cfg->data_tail_max = pr.data_tail_max;
     cfg->h4_fixed = pr.h4_fixed;
     cfg->h4_noop = pr.h4_noop;
     cfg->init_total = pr.init_total;
@@ -327,7 +335,13 @@ uint8_t *transform_outbound_profile(uint8_t *buf, int dataoff, int n,
             *out_len = n;
             return data;
         }
-        if (pr->h4.min == pr->h4.max)
+        if (pr->data_tail_max) {
+            int tail = data_tail_len(cfg, pr->data_tail_max, pr->s4 + n,
+                                     mix64(rand_val ^ 0x7A11E45ull));
+            write32_le(data, h4_pick_block(&pr->h4, rand_val) + (uint32_t)tail);
+            fill_padding(cfg, data + n, tail, rand_val ^ 0xFEED1ull);
+            n += tail;
+        } else if (pr->h4.min == pr->h4.max)
             write32_le(data, pr->h4_fixed);
         else
             write32_le(data, hrange_pick(&pr->h4, rand_val));
@@ -502,11 +516,12 @@ uint8_t *transform_inbound_profile(uint8_t *buf, int n, const awg_config_t *cfg,
     /* Transport data: variable size, checked last */
     if (n >= pr->s4 + WG_TRANSPORT_MIN) {
         uint32_t h = read32_le(buf + pr->s4) ^ type_mask;
-        if (hrange_contains(&pr->h4, h)) {
+        int tail = pr->rt == AWG_RT_ALL ? h4_named_tail(&pr->h4, h) : 0;
+        if (hrange_contains(&pr->h4, h) && n - tail >= pr->s4 + WG_TRANSPORT_MIN) {
             if (kstream)
                 chacha20_xor_ks(buf + pr->s4, kstream, AWG_HP_TRANSPORT_HDR);
             write32_le(buf + pr->s4, WG_TRANSPORT_DATA);
-            *out_len = n - pr->s4;
+            *out_len = n - pr->s4 - tail;
             return buf + pr->s4;
         }
     }

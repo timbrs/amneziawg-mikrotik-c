@@ -22,7 +22,7 @@
 | `AWG_S4` | Нет | `0` | Паддинг transport data (v2) |
 | `AWG_I1`--`AWG_I5` | Нет | -- | CPS-шаблоны (v1.5/v2/v3) |
 | `AWG_HEADER_PROTECTION_KEY` | Нет | -- | Ключ шифрования заголовка (v3), base64 (44 симв.) или hex (64 симв.). Задан — включается AmneziaWG 3.0 |
-| `AWG_RANDOM_TRAILERS` | Нет | `off` | v3.1: случайный хвост у рукопожатий (`on`/`off`). Должен совпадать с сервером |
+| `AWG_RANDOM_TRAILERS` | Нет | `off` | v3.1: случайный хвост у рукопожатий (`on`/`off`), `all` — ещё и у пакетов данных ([как это работает](protocol.md#хвост-у-пакетов-данных)). Должен совпадать с сервером |
 | `AWG_DISABLE_COOKIES` | Нет | `off` | v3.1: не выпускать наружу cookie reply (`on`/`off`) |
 | `AWG_MODE` | Нет | `normal` | Режим работы: `normal`, `reverse`, `server` |
 | `AWG_FB_H1`--`AWG_FB_H4` | Нет | -- | Ступень 1 цепочки отката: типы сообщений. Включает цепочку |
@@ -62,7 +62,7 @@
 | `AWG_STATS` | Нет | `0` | Период строки статистики (пропускная способность, наши дропы, дропы ядра, по-сокетные), сек |
 | `AWG_DNS` | Нет | -- | DNS-сервер для резолва hostname в AWG_REMOTE |
 | `AWG_REJECT_AFTER` | Нет | -- | v3: принимается, не эмулируется. При нижней границе < 150 с прокси печатает WARN |
-| `AWG_CONTENT_PADDING` | Нет | -- | v3: принимается и игнорируется (см. ниже) |
+| `AWG_CONTENT_PADDING` | Нет | -- | v3: длина хвоста у пакетов данных при `AWG_RANDOM_TRAILERS=all`, например `10-100`; иначе принимается и игнорируется |
 | `AWG_REKEY_AFTER`, `AWG_REKEY_TIMEOUT`, `AWG_KEEPALIVE_TIMEOUT`, `AWG_MAX_HANDSHAKE_ATTEMPTS` | Нет | -- | v3: принимаются и игнорируются (см. ниже) |
 
 `*` В `server` режиме должен быть задан либо legacy `AWG_CLIENT_PUB`, либо явный direct-peer список `AWG_CLIENT_PUBS` / `AWG_CLIENT_PUBS_FILE`.

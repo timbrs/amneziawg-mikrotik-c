@@ -36,13 +36,23 @@ All of these variables are accepted so a provider `.conf` carries over intact, a
 
 **`RandomTrailers` (`AWG_RANDOM_TRAILERS=on`)** appends a random tail to every handshake (init, response, cookie reply), so their sizes stop being a fingerprint — an init used to weigh exactly `S1 + 148` bytes, and that single number was enough to spot AmneziaWG in a UDP stream. The tail length is drawn from `[0, window − packet size)`, where the window is the largest datagram seen on this connection (never below 500 bytes, never above 1500), so a padded handshake lands in the same size range as the tunnel's own traffic. On receive, the proxy accepts a handshake of any length from the expected one upwards and cuts the tail off.
 
-Transport packets are left alone: there the trailer goes **inside** the encryption (as ordinary content padding) and is stripped by WireGuard on the far side. The proxy holds no session keys, so appending bytes from outside would break the AEAD tag — and nothing is lost, since transport packets already vary in size; the handshakes were the fingerprint.
+With `on`, transport packets are left alone: there the trailer goes **inside** the encryption (as ordinary content padding) and is stripped by WireGuard on the far side, and the proxy holds no session keys. The router's packet sizes then stay multiples of 16 (plus the constant S4); the `all` mode takes that away.
 
 The setting has to match the server: a 3.0 peer measures sizes exactly and drops a padded handshake. In the fallback chain the trailer is per stage (`AWG_FB_RANDOM_TRAILERS`), so a stage describing an older server stays byte for byte as it was.
 
 **`DisableCookies` (`AWG_DISABLE_COOKIES=on`)** stops cookie replies (type 3) from going out at all. A cookie is the answer to a handshake under load, and it makes the server easy to probe: send a junk init, get back a packet of a known size. With this on, the proxy drops that reply. It is meaningful in `reverse` and `server` mode, where our own WireGuard emits cookies; in plain client mode they hardly ever occur.
 
 Both are carried over from a `.conf` by the configurator as-is (`RandomTrailers = on` → `AWG_RANDOM_TRAILERS=on`); `on`/`off` and `1`/`0` are both accepted.
+
+### Trailers on data packets
+
+**`AWG_RANDOM_TRAILERS=all`** appends a random trailer to transport packets as well, outside the encryption. The server has to know how to cut it: `RandomTrailers = all` in the kernel module, `amneziawg-go` and `awg`.
+
+- **How the server learns the length.** H4 is read as blocks of 2048 values: the offset of the type within its block is the trailer length, the start of a block means no trailer. The type is hidden by header protection, so the mode needs `AWG_HEADER_PROTECTION_KEY`; without it the proxy does not start.
+- **`AWG_H4` is a range of 2048 values or more**, the same as on the server. A narrower one makes the trailer shorter, a single value leaves none (WARN in the log).
+- **The length** comes from `AWG_CONTENT_PADDING`, like `ContentPaddingAddition` in the reference; unset, it is anything up to the largest datagram of the connection. A packet never grows past that size, so a full-size one goes out without a trailer and is not fragmented.
+- **Speed.** Consecutive packets of one size get a trailer of one length: otherwise GSO could not join them into one call. On a weak router set `AWG_CONTENT_PADDING`: on hAP ac³ 96-byte packets with a `0-100` trailer run at the speed of `on` (33 thousand packets per second), without a limit it is 24 thousand.
+- **Switching without an outage.** The server goes first: a single-valued `H4` becomes a range of exactly 2048 values that starts at that value, and `all` is turned on. Clients with the old `H4` keep working — their type is the start of the only block. With a wider range the server also answers with the types of other blocks, and such a client drops them.
 
 ## IPv6
 

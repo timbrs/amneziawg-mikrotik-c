@@ -22,7 +22,7 @@
 | `AWG_S4` | No | `0` | Transport data padding (v2) |
 | `AWG_I1`--`AWG_I5` | No | -- | CPS templates (v1.5/v2/v3) |
 | `AWG_HEADER_PROTECTION_KEY` | No | -- | Header protection key (v3), base64 (44 chars) or hex (64 chars). Setting it enables AmneziaWG 3.0 |
-| `AWG_RANDOM_TRAILERS` | No | `off` | v3.1: random trailer on handshakes (`on`/`off`). Must match the server |
+| `AWG_RANDOM_TRAILERS` | No | `off` | v3.1: random trailer on handshakes (`on`/`off`), `all` adds one to data packets too ([how it works](protocol.md#trailers-on-data-packets)). Must match the server |
 | `AWG_DISABLE_COOKIES` | No | `off` | v3.1: never send a cookie reply outbound (`on`/`off`) |
 | `AWG_MODE` | No | `normal` | Operating mode: `normal`, `reverse`, `server` |
 | `AWG_FB_H1`--`AWG_FB_H4` | No | -- | Fallback chain stage 1: message types. Enables the chain |
@@ -62,7 +62,7 @@
 | `AWG_STATS` | No | `0` | Seconds between stat lines (throughput, our drops, kernel drops, per-socket drops) |
 | `AWG_DNS` | No | -- | DNS server for hostname resolution in AWG_REMOTE |
 | `AWG_REJECT_AFTER` | No | -- | v3: accepted, not emulated. Logs a WARN when the lower bound is < 150 s |
-| `AWG_CONTENT_PADDING` | No | -- | v3: accepted and ignored (see below) |
+| `AWG_CONTENT_PADDING` | No | -- | v3: trailer length on data packets with `AWG_RANDOM_TRAILERS=all`, e.g. `10-100`; otherwise accepted and ignored |
 | `AWG_REKEY_AFTER`, `AWG_REKEY_TIMEOUT`, `AWG_KEEPALIVE_TIMEOUT`, `AWG_MAX_HANDSHAKE_ATTEMPTS` | No | -- | v3: accepted and ignored (see below) |
 
 `*` In `server` mode, you must set either the legacy `AWG_CLIENT_PUB` fallback or the explicit direct-peer list via `AWG_CLIENT_PUBS` / `AWG_CLIENT_PUBS_FILE`.

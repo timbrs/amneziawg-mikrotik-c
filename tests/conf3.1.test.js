@@ -55,6 +55,11 @@ ok('a v3.1 config validates', w.validate(w.parseConf(
     conf('RandomTrailers = on\nDisableCookies = off'))).length === 0);
 ok('0/1 form validates', w.validate(w.parseConf(
     conf('RandomTrailers = 1\nDisableCookies = 0'))).length === 0);
+ok('trailers on data packets validate with a header protection key', w.validate(w.parseConf(
+    conf('RandomTrailers = all'))).length === 0);
+ok('...and are an error without it', w.validate(w.parseConf(
+    conf('RandomTrailers = all').replace(/HeaderProtectionKey.*\n/, '')))
+    .some(e => e.indexOf('RandomTrailers') >= 0));
 
 /* ---- garbage is rejected rather than silently carried over ---- */
 const bad = w.validate(w.parseConf(conf('RandomTrailers = maybe')));

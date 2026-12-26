@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdatomic.h>
 #include "chacha20.h"
+#include "fastrand.h"
 
 /* WireGuard message types (LE uint32 in first 4 bytes) */
 #define WG_HANDSHAKE_INIT      1
@@ -35,14 +36,18 @@
  * packet, so their sizes stop being a fingerprint. The receiver accepts any
  * length at or above the expected one and cuts the tail off. Transport packets
  * carry their trailer *inside* the AEAD as ordinary content padding, which the
- * peer's WireGuard strips on its own — the proxy holds no keys and therefore
- * neither adds nor removes anything there.
+ * peer's WireGuard strips on its own — the proxy holds no keys and adds nothing
+ * there; what it can do for them is below.
  *
  * The trailer length is drawn from [0, udp_window - packet_size): the window is
  * the largest datagram seen on this connection (never below 500, never above
  * the packet buffer), so a padded handshake never stands out against the
  * transport traffic around it. */
 #define AWG_DEFAULT_UDP_WINDOW 500
+
+#define AWG_RT_HANDSHAKES 1
+#define AWG_RT_ALL        2
+#define AWG_DATA_TAIL_BLOCK 2048
 
 /* Fallback chain length: v3 -> v2 -> v1.5 -> v1 */
 #define AWG_MAX_PROFILES 4
@@ -60,6 +65,20 @@ static inline uint32_t hrange_pick(const hrange_t *r, uint64_t rand_val) {
 
 static inline int hrange_contains(const hrange_t *r, uint32_t v) {
     return v >= r->min && v <= r->max;
+}
+
+static inline int h4_longest_tail(const hrange_t *h4) {
+    uint32_t span = h4->max - h4->min;
+    return span < AWG_DATA_TAIL_BLOCK ? (int)span : AWG_DATA_TAIL_BLOCK - 1;
+}
+
+static inline uint32_t h4_pick_block(const hrange_t *h4, uint64_t rand_val) {
+    uint32_t last = h4->max - h4->min - (uint32_t)h4_longest_tail(h4);
+    return h4->min + (uint32_t)(rand_val % (last / AWG_DATA_TAIL_BLOCK + 1)) * AWG_DATA_TAIL_BLOCK;
+}
+
+static inline int h4_named_tail(const hrange_t *h4, uint32_t type) {
+    return (int)((type - h4->min) % AWG_DATA_TAIL_BLOCK);
 }
 
 /* CPS segment kinds */
@@ -99,8 +118,9 @@ typedef struct {
     hrange_t h1, h2, h3, h4;
     cps_template_t *cps[5]; /* I1-I5, NULL if not configured */
     int hp_on;              /* v3: this profile encrypts the header */
-    int rt;                 /* v3.1: append a random trailer to handshakes */
+    int rt;                 /* v3.1: 0, AWG_RT_HANDSHAKES or AWG_RT_ALL */
     /* Derived (filled by config_compute_profile) */
+    int data_tail_max;
     uint32_t h4_fixed;
     int h4_noop;
     int init_total;
@@ -151,7 +171,9 @@ typedef struct {
     int cookie_total;   /* S3 + 64 */
     int hp_on;          /* active profile encrypts the header */
     int rt;             /* active profile appends random trailers */
+    int data_tail_max;
     int rt_any;         /* any profile does — gates the window bookkeeping */
+    hrange_t content_padding;
     int disable_cookies; /* v3.1: never forward a cookie reply outbound */
     /* Largest datagram seen on this connection — the ceiling for trailer
      * lengths. Written by both I/O threads, read by the transform: a stale or
@@ -220,6 +242,31 @@ static inline void awg_window_note(awg_config_t *cfg, int size) {
     if (!cfg->rt_any) return;
     if ((uint32_t)size > atomic_load_explicit(&cfg->udp_window, memory_order_relaxed))
         atomic_store_explicit(&cfg->udp_window, (uint32_t)size, memory_order_relaxed);
+}
+
+static inline int data_tail_len(const awg_config_t *cfg, int longest, int size,
+                                uint64_t rand_val) {
+    int win = (int)atomic_load_explicit(&cfg->udp_window, memory_order_relaxed);
+    if (win > AWG_PACKET_BUF_SIZE) win = AWG_PACKET_BUF_SIZE;
+    int room = win - size;
+    if (room <= 0) return 0;
+    if (room > longest) room = longest;
+    if (!cfg->content_padding.max) return (int)(rand_val % ((uint32_t)room + 1));
+    uint32_t len = hrange_pick(&cfg->content_padding, rand_val);
+    return len < (uint32_t)room ? (int)len : room;
+}
+
+typedef struct {
+    int size, len;
+} data_tail_run_t;
+
+static inline int data_tail_run_len(data_tail_run_t *run, const awg_config_t *cfg,
+                                    int longest, int size, fastrand_t *rng) {
+    if (run->size != size) {
+        run->size = size;
+        run->len = data_tail_len(cfg, longest, size, fastrand_u64(rng));
+    }
+    return run->len;
 }
 
 /* Compute MAC1 keys and fast-path flags. Call after setting all config fields. */

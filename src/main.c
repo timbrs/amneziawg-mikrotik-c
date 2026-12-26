@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sched.h>
 
@@ -27,6 +28,11 @@ static int parse_bool_str(const char *s) {
     if ((s[0] == 'o' || s[0] == 'O') && (s[1] == 'n' || s[1] == 'N') && !s[2]) return 1;
     if ((s[0] == 't' || s[0] == 'T') || (s[0] == 'y' || s[0] == 'Y')) return 1;
     return parse_int_str(s) != 0;
+}
+
+static int parse_trailers_str(const char *s) {
+    if (strcasecmp(s, "all") == 0 || strcmp(s, "2") == 0) return AWG_RT_ALL;
+    return parse_bool_str(s) ? AWG_RT_HANDSHAKES : 0;
 }
 
 static uint32_t parse_uint32(const char *s) {
@@ -252,7 +258,7 @@ static int parse_fb_stage(awg_config_t *cfg, int stage, awg_profile_t *fb) {
     if ((v = getenv(fb_name(nb, stage, "S4"))) && v[0]) fb->s4 = parse_int_str(v);
     if ((v = getenv(fb_name(nb, stage, "HP"))) && v[0]) fb->hp_on = parse_int_str(v) != 0;
     if ((v = getenv(fb_name(nb, stage, "RANDOM_TRAILERS"))) && v[0])
-        fb->rt = parse_bool_str(v);
+        fb->rt = parse_trailers_str(v);
     if (fb->hp_on && !cfg->hp_key_set) {
         const char *parts[] = { fb_name(nb, stage, "HP"),
                                 "=1 requires AWG_HEADER_PROTECTION_KEY" };
@@ -276,13 +282,14 @@ static int parse_fb_stage(awg_config_t *cfg, int stage, awg_profile_t *fb) {
 /* AWG 3.0 sender-side timing parameters. The proxy forwards packets as they
  * arrive and never paces them, so these are accepted (a v3 .conf carries over
  * unchanged and nothing crashes on unknown keys) and reported as not applied. */
-static void report_unemulated_env(void) {
+static void report_unemulated_env(const awg_config_t *cfg) {
     static const char *names[] = {
         "AWG_REKEY_AFTER", "AWG_REKEY_TIMEOUT", "AWG_KEEPALIVE_TIMEOUT",
         "AWG_MAX_HANDSHAKE_ATTEMPTS", "AWG_CONTENT_PADDING",
     };
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         const char *v = getenv(names[i]);
+        if (cfg->data_tail_max && strcmp(names[i], "AWG_CONTENT_PADDING") == 0) continue;
         if (v && v[0])
             log_info3(names[i], ": accepted but not emulated — the proxy relays "
                       "packets as they arrive: ", v);
@@ -484,7 +491,9 @@ int main(void) {
      * cookie, so their sizes stop being a fingerprint. Both peers must agree:
      * a 3.0 peer measures sizes exactly and drops a padded handshake. */
     if ((v = getenv("AWG_RANDOM_TRAILERS")) && v[0])
-        cfg->rt = parse_bool_str(v);
+        cfg->rt = parse_trailers_str(v);
+    if ((v = getenv("AWG_CONTENT_PADDING")) && v[0] && parse_hrange(v, &cfg->content_padding) < 0)
+        fatal("AWG_CONTENT_PADDING: invalid range");
 
     /* AWG 3.1 — DisableCookies: the interface answers no handshake with a
      * cookie reply, so the proxy drops the one the local WireGuard produced
@@ -821,6 +830,15 @@ int main(void) {
         log_info("config: AWG 3.0 header protection enabled (ChaCha20 over the packet header)");
     if (cfg->rt)
         log_info("config: AWG 3.1 random trailers enabled (handshakes get a random tail)");
+    if (cfg->data_tail_max) {
+        char tb[12];
+        const char *parts[] = { "config: data packets get a random tail too, up to ",
+                                u32_to_str(tb, (unsigned)cfg->data_tail_max), " bytes" };
+        log_infon(parts, 3);
+    } else if (cfg->rt == AWG_RT_ALL) {
+        log_msg("WARN: ", "AWG_RANDOM_TRAILERS=all needs AWG_H4 to be a range: with a single "
+                "value data packets go out without a tail");
+    }
     if (cfg->disable_cookies)
         log_info("config: AWG 3.1 cookie replies disabled (outbound cookies are dropped)");
     if (cfg->profile_count > 1) {
@@ -836,7 +854,7 @@ int main(void) {
                 ": S1=", u32_to_str(s1b, fb->s1), " S2=", u32_to_str(s2b, fb->s2),
                 " S3=", u32_to_str(s3b, fb->s3), " S4=", u32_to_str(s4b, fb->s4),
                 fb->hp_on ? " HP=on" : " HP=off",
-                fb->rt ? " RT=on" : " RT=off" };
+                fb->rt == AWG_RT_ALL ? " RT=all" : fb->rt ? " RT=on" : " RT=off" };
             log_infon(sparts, 12);
             char h1b[12], h2b[12], h3b[12], h4b[12];
             const char *hparts[] = { "config: FB stage ", u32_to_str(ib, i),
@@ -846,7 +864,7 @@ int main(void) {
             log_infon(hparts, 10);
         }
     }
-    report_unemulated_env();
+    report_unemulated_env(cfg);
     if (cfg->no_gro)
         log_info("config: UDP GRO disabled (AWG_NO_GRO=1)");
     if (cfg->no_gso)

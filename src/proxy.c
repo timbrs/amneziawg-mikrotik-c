@@ -36,8 +36,11 @@ static void fill_h4_ring(proxy_t *p, int prof) {
             ring[i] = v;
         return;
     }
-    for (int i = 0; i < H4_RING_SIZE; i++)
-        ring[i] = hrange_pick(h4, fastrand_u64(&p->rng));
+    int blocks = p->cfg->profiles[prof].data_tail_max > 0;
+    for (int i = 0; i < H4_RING_SIZE; i++) {
+        uint64_t r = fastrand_u64(&p->rng);
+        ring[i] = blocks ? h4_pick_block(h4, r) : hrange_pick(h4, r);
+    }
 }
 
 static void fill_h4_rings(proxy_t *p) {
@@ -3206,6 +3209,8 @@ static void *c2s_thread_normal(void *arg) {
         int nsend = 0;
         const int s4 = cfg->s4;
         const int hp = cfg->hp_on;
+        const int tail_max = cfg->data_tail_max;
+        data_tail_run_t tail_run = { 0, 0 };
         int xport = 0;
         uint32_t bytes = 0;
 
@@ -3220,8 +3225,14 @@ static void *c2s_thread_normal(void *arg) {
                 uint32_t h;
                 memcpy(&h, data, 4);
                 if (h == WG_TRANSPORT_DATA) {
+                    int tail = 0;
+                    if (tail_max) {
+                        tail = data_tail_run_len(&tail_run, cfg, tail_max, s4 + n, &p->rng_c2s);
+                        csprng_pool_fill(&p->pad_c2s, data + n, (size_t)tail);
+                        n += tail;
+                    }
                     if (!cfg->h4_noop) {
-                        uint32_t h4 = pick_h4(p);
+                        uint32_t h4 = pick_h4(p) + (uint32_t)tail;
                         memcpy(data, &h4, 4);
                     }
                     uint8_t *base = data;
@@ -3397,7 +3408,8 @@ static void *c2s_thread_reverse(void *arg) {
                         memcpy(&mask, kstream, 4);
                         h ^= mask;
                     }
-                    if (hrange_contains(&pr->h4, h) &&
+                    const int tail = pr->rt == AWG_RT_ALL ? h4_named_tail(&pr->h4, h) : 0;
+                    if (hrange_contains(&pr->h4, h) && n - tail >= s4 + WG_TRANSPORT_MIN &&
                         !(pr->rt && awg_rt_proved_handshake(cfg, pr, pkt, n, mask))) {
                         if (kstream)
                             chacha20_xor_ks(pkt + s4, kstream, AWG_HP_TRANSPORT_HDR);
@@ -3422,7 +3434,7 @@ static void *c2s_thread_reverse(void *arg) {
                         }
 
                         p->send_c2s.iovecs[nsend].iov_base = pkt + s4;
-                        p->send_c2s.iovecs[nsend].iov_len = n - s4;
+                        p->send_c2s.iovecs[nsend].iov_len = n - s4 - tail;
                         nsend++;
                         continue;
                     }
@@ -3530,7 +3542,8 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
                 memcpy(&mask, kstream, 4);
                 h ^= mask;
             }
-            if (hrange_contains(&cfg->h4, h) &&
+            const int tail = cfg->rt == AWG_RT_ALL ? h4_named_tail(&cfg->h4, h) : 0;
+            if (hrange_contains(&cfg->h4, h) && n - tail >= s4 + WG_TRANSPORT_MIN &&
                 !(cfg->rt && awg_rt_proved_handshake(cfg, config_active_profile(cfg), pkt, n, mask))) {
                 if (kstream)
                     chacha20_xor_ks(pkt + s4, kstream, AWG_HP_TRANSPORT_HDR);
@@ -3539,7 +3552,7 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
                 awg_window_note(cfg, n);
                 int idx = *nsend;
                 send_iovecs[idx].iov_base = pkt + s4;
-                send_iovecs[idx].iov_len = n - s4;
+                send_iovecs[idx].iov_len = n - s4 - tail;
                 send_addrs[idx] = p->client_addr;
                 (*nsend)++;
                 if (!atomic_exchange_explicit(&p->fe_transport_s2c, 1, memory_order_relaxed))
@@ -3598,7 +3611,7 @@ static inline int process_s2c_pkt_reverse(proxy_t *p, uint8_t *base, uint8_t *pk
                                            int n, int prefix,
                                            struct iovec *send_iovecs,
                                            cliaddr_t *send_addrs,
-                                           int *nsend) {
+                                           int *nsend, data_tail_run_t *tail_run) {
     awg_config_t *cfg = p->cfg;
     int server_mode = (cfg->mode == AWG_MODE_SERVER);
 
@@ -3671,8 +3684,14 @@ static inline int process_s2c_pkt_reverse(proxy_t *p, uint8_t *base, uint8_t *pk
         uint32_t h;
         memcpy(&h, pkt, 4);
         if (h == WG_TRANSPORT_DATA) {
+            int tail = 0;
+            if (pr->data_tail_max) {
+                tail = data_tail_run_len(tail_run, cfg, pr->data_tail_max, pr->s4 + n, &p->rng_s2c);
+                csprng_pool_fill(&p->pad_s2c, pkt + n, (size_t)tail);
+                n += tail;
+            }
             if (!pr->h4_noop) {
-                uint32_t h4 = pick_h4_prof(p, prof);
+                uint32_t h4 = pick_h4_prof(p, prof) + (uint32_t)tail;
                 memcpy(pkt, &h4, 4);
             }
             uint8_t *out = pkt;
@@ -3986,6 +4005,7 @@ static void *s2c_thread(void *arg) {
 
             if (!reverse && !atomic_load_explicit(&p->has_client, memory_order_acquire)) continue;
 
+            data_tail_run_t tail_run = { 0, 0 };
             for (int i = 0; i < nrecv; i++) {
                 int n = (int)rs->msgs[i].msg_len;
                 if (n <= 0) continue;
@@ -3993,7 +4013,7 @@ static void *s2c_thread(void *arg) {
                     process_s2c_pkt_reverse(p, rs->bufs[i],
                                             rs->bufs[i] + s2c_headroom, n,
                                             s2c_headroom,
-                                            ss->iovecs, ss->addrs, &nsend);
+                                            ss->iovecs, ss->addrs, &nsend, &tail_run);
                 } else {
                     process_s2c_pkt_normal(p, rs->bufs[i], n,
                                            ss->iovecs, ss->addrs, &nsend);
