@@ -77,7 +77,8 @@ static inline int hrange_contains(const hrange_t *r, uint32_t v) {
 
 typedef struct {
     uint8_t kind;
-    uint16_t size;        /* for r/rc/rd */
+    uint16_t size;        /* for r/rc/rd: exact, or the low end of MIN-MAX */
+    uint16_t size_max;
     uint16_t data_off;    /* offset into static_data for 'b' */
     uint16_t data_len;    /* length in static_data for 'b' */
 } cps_segment_t;

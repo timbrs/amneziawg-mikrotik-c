@@ -26,6 +26,17 @@ static int parse_int(const char *s, int len) {
     return v;
 }
 
+static int parse_size(const char *s, int len, cps_segment_t *seg) {
+    int dash = 0;
+    while (dash < len && s[dash] != '-') dash++;
+    int lo = parse_int(s, dash);
+    int hi = dash < len ? parse_int(s + dash + 1, len - dash - 1) : lo;
+    if (lo <= 0 || hi < lo || hi > UINT16_MAX) return -1;
+    seg->size = (uint16_t)lo;
+    seg->size_max = (uint16_t)hi;
+    return 0;
+}
+
 static int skip_spaces(const char *s, int i, int len) {
     while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
     return i;
@@ -81,26 +92,11 @@ int cps_parse(const char *s, cps_template_t *tmpl) {
             break;
         }
         case 'r': {
-            /* <r SIZE>, <rc SIZE>, <rd SIZE> */
-            if (inner_len > 1 && s[inner_start + 1] == 'c') {
-                int p = skip_spaces(s, inner_start + 2, end);
-                int size = parse_int(s + p, end - p);
-                if (size <= 0) return -1;
-                seg->kind = CPS_RANDOM_CHARS;
-                seg->size = size;
-            } else if (inner_len > 1 && s[inner_start + 1] == 'd') {
-                int p = skip_spaces(s, inner_start + 2, end);
-                int size = parse_int(s + p, end - p);
-                if (size <= 0) return -1;
-                seg->kind = CPS_RANDOM_DIGITS;
-                seg->size = size;
-            } else {
-                int p = skip_spaces(s, inner_start + 1, end);
-                int size = parse_int(s + p, end - p);
-                if (size <= 0) return -1;
-                seg->kind = CPS_RANDOM;
-                seg->size = size;
-            }
+            /* <r SIZE>, <rc SIZE>, <rd SIZE>, where SIZE is N or MIN-MAX */
+            char set = inner_len > 1 ? s[inner_start + 1] : 0;
+            seg->kind = set == 'c' ? CPS_RANDOM_CHARS : set == 'd' ? CPS_RANDOM_DIGITS : CPS_RANDOM;
+            int p = skip_spaces(s, inner_start + (seg->kind == CPS_RANDOM ? 1 : 2), end);
+            if (parse_size(s + p, end - p, seg) < 0) return -1;
             break;
         }
         case 't':
@@ -120,7 +116,7 @@ int cps_parse(const char *s, cps_template_t *tmpl) {
                 int size = parse_int(s + p, end - p);
                 if (size <= 0) return -1;
                 seg->kind = CPS_ZEROS;
-                seg->size = size;
+                seg->size = seg->size_max = size;
                 break;
             }
             i = end + 1;
@@ -144,7 +140,7 @@ int cps_max_size(const cps_template_t *tmpl) {
         case CPS_STATIC: total += seg->data_len; break;
         case CPS_RANDOM: case CPS_RANDOM_CHARS: case CPS_RANDOM_DIGITS:
         case CPS_ZEROS:
-            total += seg->size; break;
+            total += seg->size_max; break;
         case CPS_TIMESTAMP: case CPS_COUNTER:
             total += 4; break;
         }
@@ -165,12 +161,20 @@ static void fill_symbols(csprng_t *rng, uint8_t *dst, int n, const char *set, in
     }
 }
 
+static int pick_size(const cps_segment_t *seg, csprng_t *rng) {
+    uint32_t r;
+    if (seg->size == seg->size_max) return seg->size;
+    csprng_fill(rng, &r, sizeof(r));
+    return seg->size + (int)(r % (uint32_t)(seg->size_max - seg->size + 1));
+}
+
 int cps_generate(const cps_template_t *tmpl, uint32_t counter, csprng_t *rng,
                  uint8_t *buf, int bufsize) {
     int off = 0;
 
     for (int i = 0; i < tmpl->nseg; i++) {
         const cps_segment_t *seg = &tmpl->segs[i];
+        const int size = pick_size(seg, rng);
         switch (seg->kind) {
         case CPS_STATIC:
             if (off + seg->data_len > bufsize) return off;
@@ -178,24 +182,24 @@ int cps_generate(const cps_template_t *tmpl, uint32_t counter, csprng_t *rng,
             off += seg->data_len;
             break;
         case CPS_RANDOM:
-            if (off + seg->size > bufsize) return off;
-            csprng_fill(rng, buf + off, (size_t)seg->size);
-            off += seg->size;
+            if (off + size > bufsize) return off;
+            csprng_fill(rng, buf + off, (size_t)size);
+            off += size;
             break;
         case CPS_RANDOM_CHARS:
-            if (off + seg->size > bufsize) return off;
-            fill_symbols(rng, buf + off, seg->size, chars52, CHARS52_LEN);
-            off += seg->size;
+            if (off + size > bufsize) return off;
+            fill_symbols(rng, buf + off, size, chars52, CHARS52_LEN);
+            off += size;
             break;
         case CPS_ZEROS:
-            if (off + seg->size > bufsize) return off;
-            memset(buf + off, 0, seg->size);
-            off += seg->size;
+            if (off + size > bufsize) return off;
+            memset(buf + off, 0, (size_t)size);
+            off += size;
             break;
         case CPS_RANDOM_DIGITS:
-            if (off + seg->size > bufsize) return off;
-            fill_symbols(rng, buf + off, seg->size, "0123456789", 10);
-            off += seg->size;
+            if (off + size > bufsize) return off;
+            fill_symbols(rng, buf + off, size, "0123456789", 10);
+            off += size;
             break;
         case CPS_TIMESTAMP: {
             if (off + 4 > bufsize) return off;

@@ -2977,13 +2977,8 @@
                 if (hex.length < 3 || hex.slice(0, 2).toLowerCase() !== '0x') return false;
                 if (!/^[0-9a-fA-F]*$/.test(hex.slice(2)) || hex.length < 4 || (hex.length - 2) % 2 !== 0) return false;
             } else if (kind === 'r') {
-                if (tag.length > 1 && (tag[1] === 'c' || tag[1] === 'd')) {
-                    var n = tag.slice(2).trim();
-                    if (!/^[1-9]\d*$/.test(n)) return false;
-                } else {
-                    var n = tag.slice(1).trim();
-                    if (!/^[1-9]\d*$/.test(n)) return false;
-                }
+                var size = /^r[cd]?\s*([1-9]\d*)(?:-([1-9]\d*))?$/.exec(tag);
+                if (!size || (size[2] && Number(size[2]) < Number(size[1]))) return false;
             } else if (kind === 'd') {
                 // AWG 3.0 tags: <d> and <ds> emit nothing, <dz N> emits N bytes
                 if (tag === 'd' || tag === 'ds') {

@@ -211,6 +211,10 @@ function cpsSize(tmpl) {
 const tpl = w.warpQuicI1();
 ok('the template matches the Chrome Initial shape', w.WARP_QUIC_RE.test(tpl), tpl);
 ok('the proxy can parse it', w.isValidCPSTemplate(tpl));
+ok('a size range is a valid template', w.isValidCPSTemplate('<r 20-90><rc 5-5><rd 7>'));
+['<r 90-20>', '<r 0-5>', '<rc 5->', '<rd 1-2-3>', '<rx 5>'].forEach(function (bad) {
+    ok('not a template: ' + bad, !w.isValidCPSTemplate(bad));
+});
 eq('a 1250-byte datagram, as Chrome sends', cpsSize(tpl), 1250);
 const hdr = /^<b 0x(c[0-9a-f])00000001(08)><r 8><b 0x(00)(00)(44d0)><r (\d+)>$/.exec(tpl);
 ok('long header, QUIC v1, DCID length 8', !!hdr);
