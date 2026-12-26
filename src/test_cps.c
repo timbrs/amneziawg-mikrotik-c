@@ -355,6 +355,28 @@ static void test_randchars_cover_alphabet(void) {
         ASSERT(seen[(uint8_t)*c]);
 }
 
+static void test_random_size_from_range(void) {
+    cps_template_t t;
+    uint8_t buf[200];
+    int seen[100] = { 0 };
+
+    ASSERT_EQ(cps_parse("<b 0xAA><r 5-7><rc 10-12><rd 20-20>", &t), 0);
+    ASSERT_EQ(cps_max_size(&t), 40);
+    for (int i = 0; i < 400; i++) {
+        int n = cps_generate(&t, 0, &rng, buf, sizeof(buf));
+        ASSERT(n >= 36 && n <= 40);
+        seen[n]++;
+        for (int j = n - 20; j < n; j++) ASSERT(buf[j] >= '0' && buf[j] <= '9');
+    }
+    for (int n = 36; n <= 40; n++) ASSERT(seen[n] > 0);
+
+    ASSERT_EQ(cps_parse("<r 7-5>", &t), -1);
+    ASSERT_EQ(cps_parse("<r 0-5>", &t), -1);
+    ASSERT_EQ(cps_parse("<r 5->", &t), -1);
+    ASSERT_EQ(cps_parse("<rc 5-6-7>", &t), -1);
+    ASSERT_EQ(cps_parse("<rd 5-70000>", &t), -1);
+}
+
 /* The configurator's WARP preset: what a Chrome QUIC v1 client Initial shows
  * without the keys, 1250 bytes in all, with a fresh DCID in every packet. */
 static void test_warp_quic_template(void) {
@@ -402,6 +424,7 @@ int main(void) {
     RUN_TEST(random_from_caller_rng);
     RUN_TEST(random_not_self_predicting);
     RUN_TEST(randchars_cover_alphabet);
+    RUN_TEST(random_size_from_range);
     RUN_TEST(warp_quic_template);
     TEST_MAIN_END();
 }

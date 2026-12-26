@@ -211,6 +211,8 @@ AWG_S4=16   # +16 bytes to each transport data packet
 
 Supported tags (matching upstream `device/obf.go`): `<b 0xHEX>` -- static bytes, `<r N>` -- N random bytes, `<rc N>` -- N random letters (52 letters, no digits), `<rd N>` -- N random digits, `<t>` -- unix time as 4 big-endian bytes, `<dz N>` -- N zero bytes, `<d>` and `<ds>` -- accepted and contribute nothing (upstream feeds I-packets an empty source). The `<c>` counter tag is our own extension; upstream will reject it.
 
+`<r>`, `<rc>` and `<rd>` also take a range `MIN-MAX` in place of `N`, for example `<r 20-90>`: the size is drawn anew for every packet. With a constant `N` the I1--I5 packets have the same sizes before every handshake, and that sequence is recognisable even when the contents are random. The range is our own extension as well; the server does not care, it drops I-packets.
+
 ```
 AWG_I1=b:48656c6c6f,r:10,t:4,c:4
 ```
