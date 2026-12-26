@@ -3159,6 +3159,11 @@
 
         // --- AWG 3.1 --- awg-tools writes these as on/off, and accepts 0/1.
         ['RandomTrailers', 'DisableCookies'].forEach(function (k) {
+            if (k === 'RandomTrailers' && iface[k] && /^(all|2)$/i.test(iface[k].trim())) {
+                if (!iface.HeaderProtectionKey)
+                    errors.push('[Interface] RandomTrailers = all -- needs HeaderProtectionKey');
+                return;
+            }
             if (iface[k] && !/^(on|off|0|1|true|false)$/i.test(iface[k].trim()))
                 errors.push('[Interface] ' + k + ' -- must be on/off (or 0/1)');
         });

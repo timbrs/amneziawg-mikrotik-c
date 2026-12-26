@@ -39,6 +39,33 @@ void csprng_init(csprng_t *r, const uint8_t key[32], uint8_t stream) {
 
 /* A partial last block is thrown away: the next call starts on a fresh one. */
 void csprng_fill(csprng_t *r, void *buf, size_t len) {
+    uint32_t blocks = (uint32_t)((len + CHACHA20_BLOCK_SIZE - 1) / CHACHA20_BLOCK_SIZE);
+    if (blocks > UINT32_MAX - r->ctr) {
+        uint32_t epoch;
+        memcpy(&epoch, r->nonce + 8, 4);
+        epoch++;
+        memcpy(r->nonce + 8, &epoch, 4);
+        r->ctr = 0;
+    }
     chacha20_keystream(r->key, r->nonce, r->ctr, (uint8_t *)buf, (int)len);
-    r->ctr += (uint32_t)((len + CHACHA20_BLOCK_SIZE - 1) / CHACHA20_BLOCK_SIZE);
+    r->ctr += blocks;
+}
+
+void csprng_pool_init(csprng_pool_t *p, csprng_t *src) {
+    p->src = src;
+    p->left = 0;
+}
+
+void csprng_pool_fill(csprng_pool_t *p, uint8_t *dst, size_t len) {
+    while (len > 0) {
+        if (p->left == 0) {
+            csprng_fill(p->src, p->buf, sizeof(p->buf));
+            p->left = sizeof(p->buf);
+        }
+        size_t n = len < p->left ? len : p->left;
+        memcpy(dst, p->buf + sizeof(p->buf) - p->left, n);
+        p->left -= n;
+        dst += n;
+        len -= n;
+    }
 }

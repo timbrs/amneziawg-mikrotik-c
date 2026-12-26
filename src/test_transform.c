@@ -1594,6 +1594,33 @@ static void test_hp_nonce_differs_between_packets(void) {
     }
 }
 
+static void test_padding_not_self_predicting(void) {
+    awg_config_t cfg = make_v3_config();
+    cfg.s1 = 32;
+    config_compute(&cfg);
+
+    uint8_t before[32] = { 0 };
+    for (uint8_t key = 0; key < 4; key++) {
+        uint8_t buf[AWG_PACKET_BUF_SIZE];
+        int dataoff = AWG_PACKET_HEADROOM;
+        uint8_t *data = buf + dataoff;
+        memset(data, 0xAA, WG_INIT_SIZE);
+        write32_le(data, WG_HANDSHAKE_INIT);
+        cfg.pad_key[0] = key;
+
+        int out_len = 0, sendJunk = 0;
+        uint8_t *out = transform_outbound(buf, dataoff, WG_INIT_SIZE, &cfg,
+                                          0x1234567890ABCDEFull, &out_len, &sendJunk);
+        ASSERT(out != NULL);
+        ASSERT(memcmp(out, before, sizeof(before)) != 0);
+        memcpy(before, out, sizeof(before));
+        fastrand_t x;
+        memcpy(&x.s, out, 8);
+        uint64_t next = fastrand_u64(&x);
+        ASSERT(memcmp(&next, out + 8, 8) != 0);
+    }
+}
+
 static void test_hp_roundtrip_response(void) {
     awg_config_t cfg = make_v3_config();
     uint8_t wire[AWG_PACKET_BUF_SIZE], back[AWG_PACKET_BUF_SIZE];
@@ -2221,6 +2248,117 @@ static void test_rt_is_per_profile(void) {
     }
 }
 
+static awg_config_t make_data_tail_config(uint32_t h4_span) {
+    awg_config_t cfg = make_v3_config();
+    cfg.rt = AWG_RT_ALL;
+    cfg.h4.max = cfg.h4.min + h4_span;
+    config_compute(&cfg);
+    return cfg;
+}
+
+static uint8_t *data_tail_send(const awg_config_t *cfg, uint8_t *buf, int n,
+                               uint64_t seed, int *out_len) {
+    int sendJunk;
+    memset(buf, 0, AWG_PACKET_HEADROOM + AWG_PACKET_BUF_SIZE);
+    write32_le(buf + AWG_PACKET_HEADROOM, WG_TRANSPORT_DATA);
+    fill_seq(buf + AWG_PACKET_HEADROOM + 4, n - 4);
+    return transform_outbound(buf, AWG_PACKET_HEADROOM, n, cfg, seed, out_len, &sendJunk);
+}
+
+static void test_data_tail_roundtrip(void) {
+    static const uint32_t spans[] = { 0, 40, 2047, 5000, 1000000 };
+    uint8_t buf[AWG_PACKET_HEADROOM + AWG_PACKET_BUF_SIZE];
+    for (unsigned s = 0; s < sizeof(spans) / sizeof(spans[0]); s++) {
+        awg_config_t cfg = make_data_tail_config(spans[s]);
+        int longest = 0;
+        for (uint64_t seed = 1; seed <= 256; seed++) {
+            int wire_len, back_len;
+            uint8_t *wire = data_tail_send(&cfg, buf, 96, seed, &wire_len);
+            int tail = wire_len - cfg.s4 - 96;
+            ASSERT(tail >= 0 && (uint32_t)tail <= spans[s]);
+            ASSERT(wire_len <= AWG_DEFAULT_UDP_WINDOW);
+            if (tail > longest) longest = tail;
+            uint8_t *back = transform_inbound(wire, wire_len, &cfg, &back_len);
+            ASSERT(back != NULL);
+            ASSERT_EQ(back_len, 96);
+            ASSERT_EQ(read32_le(back), WG_TRANSPORT_DATA);
+            for (int i = 4; i < 96; i++) ASSERT_EQ(back[i], (uint8_t)(i - 4));
+        }
+        ASSERT_EQ(longest > 0, spans[s] > 0);
+    }
+}
+
+static void test_data_tail_keeps_to_content_padding(void) {
+    uint8_t buf[AWG_PACKET_HEADROOM + AWG_PACKET_BUF_SIZE];
+    awg_config_t cfg = make_data_tail_config(2047);
+    cfg.content_padding = (hrange_t){10, 100};
+    for (uint64_t seed = 1; seed <= 256; seed++) {
+        int wire_len;
+        ASSERT(data_tail_send(&cfg, buf, 96, seed, &wire_len) != NULL);
+        int tail = wire_len - cfg.s4 - 96;
+        ASSERT(tail >= 10 && tail <= 100);
+    }
+}
+
+static void test_data_tail_none_on_full_size(void) {
+    uint8_t buf[AWG_PACKET_HEADROOM + AWG_PACKET_BUF_SIZE];
+    awg_config_t cfg = make_data_tail_config(2047);
+    awg_window_note(&cfg, cfg.s4 + 1408);
+    for (uint64_t seed = 1; seed <= 32; seed++) {
+        int wire_len;
+        ASSERT(data_tail_send(&cfg, buf, 1408, seed, &wire_len) != NULL);
+        ASSERT_EQ(wire_len, cfg.s4 + 1408);
+    }
+}
+
+static void test_data_tail_accepts_sender_without_tails(void) {
+    uint8_t buf[AWG_PACKET_HEADROOM + AWG_PACKET_BUF_SIZE];
+    awg_config_t plain = make_v31_config();
+    awg_config_t cfg = make_data_tail_config(2047);
+    int wire_len, back_len;
+    uint8_t *wire = data_tail_send(&plain, buf, 96, 7, &wire_len);
+    ASSERT_EQ(wire_len, plain.s4 + 96);
+    ASSERT(transform_inbound(wire, wire_len, &cfg, &back_len) != NULL);
+    ASSERT_EQ(back_len, 96);
+}
+
+static void test_data_tail_longer_than_packet_is_dropped(void) {
+    uint8_t buf[AWG_PACKET_HEADROOM + AWG_PACKET_BUF_SIZE];
+    awg_config_t cfg = make_data_tail_config(2047);
+    int wire_len, back_len;
+    uint64_t seed = 0;
+    uint8_t *wire;
+    do {
+        wire = data_tail_send(&cfg, buf, WG_TRANSPORT_MIN, ++seed, &wire_len);
+    } while (wire_len == cfg.s4 + WG_TRANSPORT_MIN);
+    ASSERT(transform_inbound(wire, wire_len - 1, &cfg, &back_len) == NULL);
+}
+
+static void test_data_tail_shared_by_run_of_equal_sizes(void) {
+    awg_config_t cfg = make_data_tail_config(2047);
+    fastrand_t rng;
+    fastrand_init(&rng, 42);
+    data_tail_run_t run = { 0, 0 };
+    int distinct = 0, last = -1;
+    for (int r = 0; r < 16; r++) {
+        int first = data_tail_run_len(&run, &cfg, cfg.data_tail_max, 110, &rng);
+        for (int i = 0; i < 8; i++)
+            ASSERT_EQ(data_tail_run_len(&run, &cfg, cfg.data_tail_max, 110, &rng), first);
+        distinct += first != last;
+        last = first;
+        run.size = 0;
+    }
+    ASSERT(distinct > 8);
+}
+
+static void test_data_tail_requires_header_protection(void) {
+    awg_config_t cfg = make_data_tail_config(2047);
+    const char *err = NULL;
+    ASSERT_EQ(config_validate(&cfg, &err), 0);
+    cfg.hp_on = 0;
+    ASSERT_EQ(config_validate(&cfg, &err), -1);
+}
+
 int main(void) {
     fprintf(stderr, "=== transform tests ===\n");
     RUN_TEST(outbound_handshake_init);
@@ -2278,6 +2416,7 @@ int main(void) {
     RUN_TEST(hp_roundtrip_init);
     RUN_TEST(hp_padding_is_not_a_clone_of_caller_prng);
     RUN_TEST(hp_nonce_differs_between_packets);
+    RUN_TEST(padding_not_self_predicting);
     RUN_TEST(reference_accepts_v1);
     RUN_TEST(reference_accepts_v1_5);
     RUN_TEST(reference_accepts_v2);
@@ -2307,5 +2446,12 @@ int main(void) {
     RUN_TEST(rt_unproved_is_the_last_resort);
     RUN_TEST(rt_without_key_keeps_old_order);
     RUN_TEST(rt_off_needs_no_mac1);
+    RUN_TEST(data_tail_roundtrip);
+    RUN_TEST(data_tail_keeps_to_content_padding);
+    RUN_TEST(data_tail_none_on_full_size);
+    RUN_TEST(data_tail_accepts_sender_without_tails);
+    RUN_TEST(data_tail_longer_than_packet_is_dropped);
+    RUN_TEST(data_tail_shared_by_run_of_equal_sizes);
+    RUN_TEST(data_tail_requires_header_protection);
     TEST_MAIN_END();
 }

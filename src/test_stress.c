@@ -396,14 +396,15 @@ static pid_t start_proxy_v3(const char *mode, int listen_port, int remote_port) 
 }
 
 /* AWG 3.1 proxy: the v3 profile with random trailers and cookies disabled. */
-static pid_t start_proxy_v31(const char *mode, int listen_port, int remote_port) {
+static pid_t start_proxy_v31(const char *mode, int listen_port, int remote_port,
+                             const char *trailers, uint32_t h4_span) {
     int src_port = find_free_port();
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
         char lbuf[32], rbuf[64], sp[8];
         char jc[8], jmin[8], jmax[8], s1[8], s2[8], s3[8], s4[8];
-        char h1[16], h2[16], h3[16], h4[16];
+        char h1[16], h2[16], h3[16], h4[24];
 
         snprintf(lbuf, sizeof(lbuf), ":%d", listen_port);
         snprintf(rbuf, sizeof(rbuf), "127.0.0.1:%d", remote_port);
@@ -421,9 +422,13 @@ static pid_t start_proxy_v31(const char *mode, int listen_port, int remote_port)
         setenv("AWG_H1", utoa_buf(TEST_H1, h1), 1);
         setenv("AWG_H2", utoa_buf(TEST_H2, h2), 1);
         setenv("AWG_H3", utoa_buf(TEST_H3, h3), 1);
-        setenv("AWG_H4", utoa_buf(TEST_H4, h4), 1);
+        if (h4_span)
+            snprintf(h4, sizeof(h4), "%u-%u", TEST_H4, TEST_H4 + h4_span);
+        else
+            utoa_buf(TEST_H4, h4);
+        setenv("AWG_H4", h4, 1);
         setenv("AWG_HEADER_PROTECTION_KEY", TEST_HP_KEY_HEX, 1);
-        setenv("AWG_RANDOM_TRAILERS", "on", 1);
+        setenv("AWG_RANDOM_TRAILERS", trailers, 1);
         setenv("AWG_DISABLE_COOKIES", "on", 1);
         setenv("AWG_SERVER_PUB", DUMMY_SERVER_PUB, 1);
         setenv("AWG_CLIENT_PUB", DUMMY_CLIENT_PUB, 1);
@@ -1741,7 +1746,7 @@ static void test_v31_random_trailers(void) {
     int server_fd = make_udp_socket(remote_port);
     ASSERT(server_fd >= 0);
 
-    pid_t proxy = start_proxy_v31("normal", listen_port, remote_port);
+    pid_t proxy = start_proxy_v31("normal", listen_port, remote_port, "on", 0);
     ASSERT(proxy > 0);
 
     int client_fd = make_client_socket();
@@ -1815,6 +1820,94 @@ static void test_v31_random_trailers(void) {
     ASSERT(poll(&pfd, 1, 500) == 0);
 
     stop_proxy(proxy);
+    close(client_fd);
+    close(server_fd);
+}
+
+static void test_v31_data_tails_on_the_wire(void) {
+    int listen_port = find_free_port();
+    int remote_port = find_free_port();
+    ASSERT(listen_port > 0 && remote_port > 0);
+    int server_fd = make_udp_socket(remote_port);
+    int client_fd = make_client_socket();
+    ASSERT(server_fd >= 0 && client_fd >= 0);
+    pid_t proxy = start_proxy_v31("normal", listen_port, remote_port, "all", 2047);
+    ASSERT(proxy > 0);
+    struct sockaddr_in proxy_addr = make_addr(listen_port);
+
+    uint8_t pkt[1500], rbuf[2048];
+    int sizes[32], got = 0, distinct = 0;
+    for (int i = 0; i < 32; i++) {
+        make_wg_transport(pkt, 0x4100u, (uint64_t)i, 96);
+        sendto(client_fd, pkt, 96, 0, (struct sockaddr *)&proxy_addr, sizeof(proxy_addr));
+        int n = recv_one(server_fd, rbuf, sizeof(rbuf), 1000);
+        if (n < 0) continue;
+        int tail = n - TEST_V3_S4 - 96;
+        ASSERT(tail >= 0 && n <= AWG_DEFAULT_UDP_WINDOW);
+        ASSERT_EQ(v3_unmask_type(rbuf, TEST_V3_S4), TEST_H4 + (uint32_t)tail);
+        ASSERT_MEM_EQ(rbuf + TEST_V3_S4 + 16, pkt + 16, 80);
+        if (tail >= 16) {
+            uint64_t x;
+            memcpy(&x, rbuf + TEST_V3_S4 + 96, 8);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ASSERT(memcmp(&x, rbuf + TEST_V3_S4 + 104, 8) != 0);
+        }
+        int fresh = 1;
+        for (int k = 0; k < got; k++) fresh &= sizes[k] != n;
+        distinct += fresh;
+        sizes[got++] = n;
+    }
+    fprintf(stderr, "          (packets=%d, sizes=%d)\n", got, distinct);
+    ASSERT(got >= 30);
+    ASSERT(distinct > 16);
+
+    stop_proxy(proxy);
+    close(client_fd);
+    close(server_fd);
+}
+
+static void test_v31_data_tails_through_two_proxies(void) {
+    int near_port = find_free_port();
+    int far_port = find_free_port();
+    int remote_port = find_free_port();
+    ASSERT(near_port > 0 && far_port > 0 && remote_port > 0);
+    int server_fd = make_udp_socket(remote_port);
+    int client_fd = make_client_socket();
+    ASSERT(server_fd >= 0 && client_fd >= 0);
+    pid_t far = start_proxy_v31("reverse", far_port, remote_port, "all", 2047);
+    pid_t near = start_proxy_v31("normal", near_port, far_port, "all", 2047);
+    ASSERT(far > 0 && near > 0);
+    struct sockaddr_in to = make_addr(near_port);
+
+    static const int sizes[] = { 32, 48, 96, 96, 96, 96, 608, 1408, 1408, 1408, 240 };
+    const int count = (int)(sizeof(sizes) / sizeof(sizes[0]));
+    int fds[2][2] = { { client_fd, server_fd }, { server_fd, client_fd } };
+    uint8_t pkt[1500], rbuf[2048];
+    for (int dir = 0; dir < 2; dir++) {
+        for (int round = 0; round < 8; round++) {
+            for (int i = 0; i < count; i++) {
+                make_wg_transport(pkt, 0x4200u, (uint64_t)(round * count + i), sizes[i]);
+                sendto(fds[dir][0], pkt, (size_t)sizes[i], 0, (struct sockaddr *)&to, sizeof(to));
+            }
+            for (int i = 0; i < count; i++) {
+                struct pollfd pfd = { .fd = fds[dir][1], .events = POLLIN };
+                ASSERT(poll(&pfd, 1, 2000) > 0);
+                struct sockaddr_in from;
+                socklen_t fromlen = sizeof(from);
+                int n = (int)recvfrom(fds[dir][1], rbuf, sizeof(rbuf), 0,
+                                      (struct sockaddr *)&from, &fromlen);
+                make_wg_transport(pkt, 0x4200u, (uint64_t)(round * count + i), sizes[i]);
+                ASSERT_EQ(n, sizes[i]);
+                ASSERT_MEM_EQ(rbuf, pkt, (size_t)n);
+                if (dir == 0 && round == 7 && i == count - 1) to = from;
+            }
+        }
+    }
+
+    stop_proxy(near);
+    stop_proxy(far);
     close(client_fd);
     close(server_fd);
 }
@@ -4254,6 +4347,8 @@ int main(void) {
     RUN_TEST(s2s_fallback);
     RUN_TEST(v3_header_protection);
     RUN_TEST(v31_random_trailers);
+    RUN_TEST(v31_data_tails_on_the_wire);
+    RUN_TEST(v31_data_tails_through_two_proxies);
     RUN_TEST(ipv6_remote);
     RUN_TEST(happy_eyeballs);
     RUN_TEST(he_both_silent_keeps_primary);
