@@ -423,8 +423,9 @@ typedef struct {
     _Atomic uint32_t sidx_map[SESSION_TABLE_SIZE];
 
     /* Last, so the layout of everything above stays as it was. */
-    csprng_t cs_c2s;                /* I-packets and junk, c2s thread only */
-    csprng_t cs_s2c;                /* I-packets and junk, s2c thread only */
+    csprng_t cs_c2s;                /* I-packets, junk and padding, c2s thread only */
+    csprng_t cs_s2c;                /* I-packets, junk and padding, s2c thread only */
+    csprng_pool_t pad_c2s, pad_s2c;
 
     /* Port rotation, see ROT_*. tick is the main loop's clock; the I/O
      * threads stamp it on what they carry. */

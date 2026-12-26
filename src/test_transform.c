@@ -1594,6 +1594,33 @@ static void test_hp_nonce_differs_between_packets(void) {
     }
 }
 
+static void test_padding_not_self_predicting(void) {
+    awg_config_t cfg = make_v3_config();
+    cfg.s1 = 32;
+    config_compute(&cfg);
+
+    uint8_t before[32] = { 0 };
+    for (uint8_t key = 0; key < 4; key++) {
+        uint8_t buf[AWG_PACKET_BUF_SIZE];
+        int dataoff = AWG_PACKET_HEADROOM;
+        uint8_t *data = buf + dataoff;
+        memset(data, 0xAA, WG_INIT_SIZE);
+        write32_le(data, WG_HANDSHAKE_INIT);
+        cfg.pad_key[0] = key;
+
+        int out_len = 0, sendJunk = 0;
+        uint8_t *out = transform_outbound(buf, dataoff, WG_INIT_SIZE, &cfg,
+                                          0x1234567890ABCDEFull, &out_len, &sendJunk);
+        ASSERT(out != NULL);
+        ASSERT(memcmp(out, before, sizeof(before)) != 0);
+        memcpy(before, out, sizeof(before));
+        fastrand_t x;
+        memcpy(&x.s, out, 8);
+        uint64_t next = fastrand_u64(&x);
+        ASSERT(memcmp(&next, out + 8, 8) != 0);
+    }
+}
+
 static void test_hp_roundtrip_response(void) {
     awg_config_t cfg = make_v3_config();
     uint8_t wire[AWG_PACKET_BUF_SIZE], back[AWG_PACKET_BUF_SIZE];
@@ -2278,6 +2305,7 @@ int main(void) {
     RUN_TEST(hp_roundtrip_init);
     RUN_TEST(hp_padding_is_not_a_clone_of_caller_prng);
     RUN_TEST(hp_nonce_differs_between_packets);
+    RUN_TEST(padding_not_self_predicting);
     RUN_TEST(reference_accepts_v1);
     RUN_TEST(reference_accepts_v1_5);
     RUN_TEST(reference_accepts_v2);

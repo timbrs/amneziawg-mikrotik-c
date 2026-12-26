@@ -142,6 +142,7 @@ typedef struct {
      * Zero key means "no v3 anywhere", exactly as in amneziawg-go. */
     uint8_t hp_key[32];
     int hp_key_set;
+    uint8_t pad_key[32];
 
     uint32_t h4_fixed;
     int h4_noop;        /* H4={4,4} && S4==0 */
